@@ -34,9 +34,13 @@ def run():
         value.update(chapterId=f"chapter-{number}", libraryId="novel", chapter=f"第{number}章 · 章节目录测试",
                      model="zipvoice", models=models, jobs=[], rev=number,
                      roleSamples={"narrator": "/audio/voices/narrator.mp3"})
-        value["lines"] = [{"id": f"shared-{i}", "role": "narrator", "text": f"第{number}章第{i + 1}句，完整章节台词。", "direction": "沉稳叙述，留出自然停顿。"} for i in range(300)]
-        for index in (9, 11):
-            value["lines"][index]["role"] = "bai"
+        if number == 3:
+            value["lines"] = []
+        else:
+            value["lines"] = [{"id": f"shared-{i}", "role": "narrator", "text": f"第{number}章第{i + 1}句，完整章节台词。", "direction": "沉稳叙述，留出自然停顿。"} for i in range(300)]
+            role = "chu" if number == 2 else "bai"
+            for index in (9, 11):
+                value["lines"][index]["role"] = role
         value["preview"] = {"url": "/audio/chapter-1.mp3", "duration": 31, "rev": 1} if number == 1 else None
         return value
     current = chapter(1)
@@ -93,7 +97,9 @@ def run():
         assert payload["rev"] == current["rev"]
         target = payload["chapterId"]
         rev = current["rev"] + 1
+        roles = copy.deepcopy(current["roles"])
         current = copy.deepcopy(states.get(target) or chapter(int(target.split("-")[-1])))
+        current["roles"] = roles
         current["rev"] = rev
         if current["preview"]:
             current["preview"]["rev"] = rev
@@ -111,6 +117,12 @@ def run():
                 page.route("**/audio/**", lambda route: route.fulfill(path=str(demo_audio), content_type="audio/mpeg"))
             page.goto(origin)
             expect(page.locator(".script-line")).to_have_count(300)
+            expect(page.locator("#nav-role-count")).to_have_text("3")
+            expect(page.locator("#role-tabs .role-tab")).to_have_count(2)
+            expect(page.locator("#dialogue-role option")).to_have_count(4)
+            expect(page.locator("#dialogue-role option[value='chu']")).to_contain_text("0 句")
+            assert page.locator("#role-tabs [data-role='chu']").count() == 0
+            assert page.locator(".speaker-picker select").first.locator("option[value='chu']").count() == 1
             expect(page.locator("#chapter-select option")).to_have_count(434)
             expect(page.locator("#chapter-position")).to_have_text("1 / 434")
             expect(page.locator("#chapter-previous")).to_be_disabled()
@@ -177,6 +189,37 @@ def run():
             page.locator("#script-search").fill("")
             expect(page.locator(".script-line")).to_have_count(300)
 
+            # Assigning a full-book speaker adds it to this chapter's voice tabs.
+            page.locator(".speaker-picker select").first.select_option("chu")
+            expect(page.locator("#role-tabs .role-tab")).to_have_count(3)
+            expect(page.locator("#role-tabs [data-role='chu']")).to_be_visible()
+            expect(page.locator("#nav-role-count")).to_have_text("3")
+            page.locator(".speaker-picker select").first.select_option("narrator")
+            expect(page.locator("#role-tabs .role-tab")).to_have_count(2)
+
+            # Editing or adding a book-wide voice leaves the current script alone.
+            original_line_count = page.locator(".script-line").count()
+            page.locator('[data-view="roles"]').click()
+            expect(page.locator("#roles-grid .role-card")).to_have_count(3)
+            page.locator("#roles-grid [data-edit-role='chu']").click()
+            expect(page.locator("#book-role-dialog")).to_be_visible()
+            page.locator("#role-editor [data-role-field='voice']").fill("全书人物编辑，尚未加入当前章。")
+            page.locator("#close-book-role").click()
+            expect(page.locator("#roles-view")).to_be_visible()
+            expect(page.locator("#roles-grid .role-card")).to_have_count(3)
+            expect(page.locator(".script-line")).to_have_count(original_line_count)
+            page.locator("#add-role-page").click()
+            expect(page.locator("#book-role-dialog")).to_be_visible()
+            page.locator("#role-editor [data-role-field='name']").fill("全书待用角色")
+            page.locator("#close-book-role").click()
+            expect(page.locator("#nav-role-count")).to_have_text("4")
+            page.locator('[data-view="script"]').click()
+            expect(page.locator("#role-tabs .role-tab")).to_have_count(2)
+            expect(page.locator("#dialogue-role option")).to_have_count(5)
+            expect(page.locator(".script-line")).to_have_count(original_line_count)
+            page.locator("#save-button").click()
+            expect(page.locator("#save-status")).to_have_text("已保存")
+
             # Failed automatic save blocks open and retains both text and current selection.
             save_conflict = True
             page.locator(".line-text").first.fill("切章冲突仍保留的台词")
@@ -199,6 +242,10 @@ def run():
             finish_open(pending_open)
             hold_open = False
             expect(page.locator("#chapter-select")).to_have_value("chapter-2")
+            expect(page.locator("#role-tabs .role-tab")).to_have_count(2)
+            expect(page.locator("#role-tabs [data-role='chu']")).to_be_visible()
+            expect(page.locator("#role-tabs [data-role='bai']")).to_have_count(0)
+            expect(page.locator("#nav-role-count")).to_have_text("4")
             expect(page.locator("#preview-play")).to_be_disabled()
             expect(page.locator("#preview-download")).not_to_be_visible()
             expect(page.locator(".line-text").first).to_have_value("第2章第1句，完整章节台词。")
@@ -230,6 +277,21 @@ def run():
             assert page.locator(".line-text").first.evaluate("(element, original) => element === original", field)
             assert ("POST", "/api/jobs") not in requests
 
+            # Empty chapters have no chapter voice tabs, while the global cast
+            # remains available for assigning a speaker after adding a line.
+            page.locator("#chapter-select").select_option("chapter-3")
+            expect(page.locator("#chapter-select")).to_have_value("chapter-3")
+            expect(page.locator(".script-line")).to_have_count(0)
+            expect(page.locator("#role-tabs .role-tab")).to_have_count(0)
+            expect(page.locator("#nav-role-count")).to_have_text("4")
+            expect(page.locator("#dialogue-role option")).to_have_count(5)
+            page.locator("#add-line").click()
+            expect(page.locator("#role-tabs .role-tab")).to_have_count(1)
+            expect(page.locator("#dialogue-role option")).to_have_count(5)
+            page.locator("#chapter-select").select_option("chapter-2")
+            expect(page.locator("#role-tabs .role-tab")).to_have_count(2)
+            expect(page.locator("#role-tabs [data-role='chu']")).to_be_visible()
+
             # Open revision failures do not throw away the chapter or restored saved edits.
             open_conflict = True
             page.locator("#chapter-previous").click()
@@ -242,10 +304,10 @@ def run():
             expect(page.locator("#preview-play")).to_be_enabled()
 
             # Chapter-specific drafts remain isolated, including explicit recovery on return.
-            page.evaluate("""() => {
-                const draft = {chapterId: 'chapter-2', rev: 2, title: '没钱修什么仙', chapter: '第2章 · 章节目录测试', model: 'zipvoice', roles: [{id:'narrator',name:'旁白',gender:'男',voice:'沉稳男声',traits:'',seed:1,speed:1,gain:0,pause:250}], lines: [{id:'offline',role:'narrator',text:'第二章离线草稿',direction:'轻声'}], savedAt:Date.now()};
+            page.evaluate("""roles => {
+                const draft = {chapterId: 'chapter-2', rev: 2, title: '没钱修什么仙', chapter: '第2章 · 章节目录测试', model: 'zipvoice', roles, lines: [{id:'offline',role:'narrator',text:'第二章离线草稿',direction:'轻声'}], savedAt:Date.now()};
                 localStorage.setItem('shengjian-draft:novel:chapter-2', JSON.stringify(draft));
-            }""")
+            }""", copy.deepcopy(current["roles"]))
             page.locator("#chapter-next").click()
             expect(page.locator("#confirm-dialog")).to_be_visible()
             page.locator("#confirm-yes").click()
@@ -282,6 +344,8 @@ def run():
             page.set_viewport_size({"width": 375, "height": 812})
             assert not page.evaluate("document.documentElement.scrollWidth > innerWidth")
             page.screenshot(path=str(ARTIFACTS / "library-mobile.png"))
+            expect(page.locator(".script-line")).to_have_count(300)
+            expect(page.locator("#dialogue-role option[value='bai']")).to_have_count(1)
             page.locator('#dialogue-role').select_option('bai')
             expect(page.locator('.script-line')).to_have_count(2)
             page.locator('.script-filters').scroll_into_view_if_needed()
@@ -298,7 +362,7 @@ def run():
             expect(page.locator("#catalog-dialog")).not_to_be_visible()
             assert not errors, errors
             browser.close()
-        print("PASS: 434-chapter navigation, generated/ungenerated and text filters, role filtering with original line numbers and complete chapter save, role reassignment and card navigation, empty states, 300 editable rows, auto-save, conflict retention, frozen switch, chapter-scoped drafts, previews/history isolation, late polling, chapter cue playback, backend models/samples, keyboard catalog, desktop/mobile, no browser errors")
+        print("PASS: 434-chapter navigation, generated/ungenerated and text filters, full-book role navigation with chapter-only voice tabs, unused-role editing and creation, role reassignment and refresh, empty chapters, role filtering with original line numbers and complete chapter save, role cards, 300 editable rows, auto-save, conflict retention, frozen switch, chapter-scoped drafts, previews/history isolation, late polling, chapter cue playback, backend models/samples, keyboard catalog, desktop/mobile, no browser errors")
     finally:
         server.shutdown()
         server.server_close()

@@ -48,11 +48,11 @@
       —
      </span>
     </button>
-    <button class="nav-item" data-view="roles">
+    <button aria-label="全书角色" class="nav-item" data-view="roles" title="全书角色">
      <span data-icon="users">
      </span>
      <span>
-      角色声线
+      全书角色
      </span>
      <span class="nav-count" id="nav-role-count">
       —
@@ -282,7 +282,7 @@
        <div class="section-toolbar">
         <div class="section-name">
          <h2 id="role-panel-title">
-          角色声线
+          本章角色声线
          </h2>
          <span id="role-count">
           0
@@ -293,7 +293,7 @@
          </span>
         </button>
        </div>
-       <div aria-label="选择角色" class="role-tabs" id="role-tabs">
+       <div aria-label="本章角色" class="role-tabs" id="role-tabs">
        </div>
        <div id="role-editor">
         <div class="empty-state compact">
@@ -336,11 +336,8 @@
     <section class="view" hidden="" id="roles-view">
      <div class="section-toolbar standalone">
       <div>
-       <h2>
-        角色设置
-       </h2>
        <p class="muted">
-        角色的声线和混音设置会用于该角色的所有句子。
+        声线设置在全书共用，卡片显示当前章节的台词数。
        </p>
       </div>
       <button class="button primary" id="add-role-page">
@@ -395,6 +392,12 @@
    <div class="catalog-search"><label class="search-box"><span data-icon="search"></span><input type="search" id="chapter-search" aria-label="查找章节名称或序号" placeholder="输入章节名称或序号"></label><div class="status-filters" id="catalog-filters" role="group" aria-label="筛选章节配音状态"><button data-audio-status="all" aria-pressed="true">全部</button><button data-audio-status="generated" aria-pressed="false">已生成</button><button data-audio-status="ungenerated" aria-pressed="false">未生成</button></div><p class="muted" id="catalog-count" role="status"></p></div>
    <div class="catalog-list" id="catalog-list" aria-label="章节列表"></div>
    <div class="catalog-footer">打开章节前会自动保存；版本冲突时保留当前编辑。</div>
+  </dialog>
+  <dialog class="modal" id="book-role-dialog" aria-labelledby="book-role-title">
+   <form class="modal-header" method="dialog">
+    <h2 id="book-role-title">编辑全书角色</h2>
+    <button class="button" id="close-book-role">完成</button>
+   </form>
   </dialog>
   <dialog class="modal" id="import-dialog">
    <form class="modal-header" method="dialog">

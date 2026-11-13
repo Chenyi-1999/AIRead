@@ -325,16 +325,25 @@ document.addEventListener('keydown', event => {
   }
 });
 
+function chapterRoleCounts() {
+  const counts = new Map();
+  for (const line of state.lines) {
+    counts.set(line.role, (counts.get(line.role) || 0) + 1);
+  }
+  return counts;
+}
+
 function updateCounts() {
+  const chapterRoles = chapterRoleCounts().size;
   $('#nav-line-count').textContent = state.lines.length;
   $('#nav-role-count').textContent = state.roles.length;
   $('#nav-job-count').textContent = jobs.length;
   $('#script-count').textContent = `${state.lines.length} 句`;
-  $('#role-count').textContent = state.roles.length;
+  $('#role-count').textContent = chapterRoles;
   $('#character-count').textContent = `${state.lines.reduce((sum,line)=>sum+line.text.replace(/\s/g,'').length,0).toLocaleString('zh-CN')} 字`;
   const assignedDirections = state.lines.filter(line => line.direction?.trim()).length;
-  $('#script-summary').textContent = `${state.roles.length} 位角色 · ${assignedDirections}/${state.lines.length} 句已设演绎`;
-  $('#generate-summary').textContent = `${state.lines.length} 句剧本 · ${state.roles.length} 位角色 · 生成后自动合并`;
+  $('#script-summary').textContent = `本章 ${chapterRoles} 位角色 · ${assignedDirections}/${state.lines.length} 句已设演绎`;
+  $('#generate-summary').textContent = `${state.lines.length} 句剧本 · ${chapterRoles} 位角色 · 生成后自动合并`;
   if (dialogueRole || $('#script-search').value.trim()) {
     const roleName = state.roles.find(role => role.id === dialogueRole)?.name;
     $('#script-summary').textContent = `${roleName ? `「${roleName}」· ` : ''}显示 ${$$('.script-line').length} 句 / 全章 ${state.lines.length} 句`;
@@ -542,14 +551,14 @@ function setView(view) {
   });
   const titles = {
     script: '章节剧本',
-    roles: '角色声线',
+    roles: '全书角色',
     jobs: '生成记录'
   };
   $('#page-title').textContent = titles[view];
   $('#view-label').textContent = titles[view];
   $('#page-subtitle').textContent = {
     script: '编辑台词、分配说话人，逐句生成与回听。',
-    roles: '管理人物音色、人设与后期混音参数。',
+    roles: '管理全书共用的人物音色、人设与混音参数。',
     jobs: '查看生成进度，回听与下载音频。'
   } [view];
   if (view === 'roles') renderRoleCards();
@@ -668,8 +677,7 @@ function renderLines() {
 
 function renderDialogueFilter() {
   if (dialogueRole && !state.roles.some(role => role.id === dialogueRole)) dialogueRole = '';
-  const counts = new Map();
-  state.lines.forEach(line => counts.set(line.role, (counts.get(line.role) || 0) + 1));
+  const counts = chapterRoleCounts();
   $('#dialogue-role').innerHTML = `<option value="">全部说话人 · ${state.lines.length} 句</option>` + state.roles.map(role => `<option value="${escapeHTML(role.id)}">${escapeHTML(role.name)} · ${counts.get(role.id) || 0} 句</option>`).join('');
   $('#dialogue-role').value = dialogueRole;
 }
@@ -741,6 +749,7 @@ $('#script-lines').addEventListener('click', async event => {
     state.lines = state.lines.filter(line => line.id !== id);
     change();
     renderLines();
+    renderRoles();
   }
   if (button.dataset.action === 'generate') generate('line', id, button);
   if (button.dataset.action === 'listen') {
@@ -761,6 +770,7 @@ function addLine() {
   change();
   $('#script-search').value = '';
   renderLines();
+  renderRoles();
   const row = $(`[data-line="${CSS.escape(id)}"]`);
   $('.line-text', row).focus();
   row.scrollIntoView({
@@ -770,24 +780,29 @@ function addLine() {
 }
 $('#add-line').onclick = addLine;
 
-function selectedRoleData() {
-  return state.roles.find(role => role.id === selectedRole) || state.roles[0];
-}
-
 function renderRoles() {
-  if (!state.roles.some(role => role.id === selectedRole)) selectedRole = state.roles[0]?.id || '';
-  $('#role-tabs').innerHTML = state.roles.map(role => `<button class="role-tab ${role.id===selectedRole?'active':''}" data-role="${escapeHTML(role.id)}" aria-pressed="${role.id===selectedRole}">${escapeHTML(role.name)}</button>`).join('');
-  const role = selectedRoleData();
+  const counts = chapterRoleCounts();
+  const cast = state.roles.filter(role => counts.has(role.id));
+  if (!counts.has(selectedRole)) selectedRole = cast[0]?.id || '';
+  $('#role-tabs').innerHTML = cast.map(role => `<button class="role-tab ${role.id===selectedRole?'active':''}" data-role="${escapeHTML(role.id)}" aria-pressed="${role.id===selectedRole}">${escapeHTML(role.name)}</button>`).join('');
+  const dialog = $('#book-role-dialog');
+  const roleId = dialog.open ? dialog.dataset.role : selectedRole;
+  const role = state.roles.find(item => item.id === roleId);
+  $('#role-editor').dataset.role = roleId || '';
   if (!role) {
-    $('#role-editor').innerHTML = '<div class="empty-state compact">添加旁白或人物，开始设置声线。</div>';
+    $('#role-editor').innerHTML = '<div class="empty-state compact">本章还没有分配台词。添加剧本并指定说话人后，这里会显示对应声线。</div>';
     return;
   }
-  $('#role-editor').innerHTML = `<div class="role-form"><div class="role-intro"><div class="role-avatar" style="color:${roleColor(role)}">${escapeHTML(role.name.slice(0,1))}</div><div><strong>${escapeHTML(role.name)}</strong><span>${state.lines.filter(line=>line.role===role.id).length} 句台词 · 独立声线</span></div></div><div class="two-fields"><label class="field">角色名称<input data-role-field="name" value="${escapeHTML(role.name)}" maxlength="40"></label><label class="field">性别<select data-role-field="gender">${['男','女','中性'].map(gender=>`<option ${gender===role.gender?'selected':''}>${gender}</option>`).join('')}</select></label></div><label class="field">音色特征<input data-role-field="voice" maxlength="300" value="${escapeHTML(role.voice)}" placeholder="如：成年男中音，沉稳、温暖"></label><label class="field">角色人设<textarea data-role-field="traits" maxlength="300" rows="2" placeholder="描述年龄、性格和常态情绪">${escapeHTML(role.traits)}</textarea></label><div class="form-section-title">声线与演绎</div><label class="field">固定随机种子<input type="number" data-role-field="seed" min="0" max="2147483647" step="1" value="${Number(role.seed)||0}"></label><p class="help-text">音色和人设用于制作角色参考音，固定随机种子可提高同角色的一致性。</p><div class="form-section-title">后期混音</div>${rangeField('speed','语速',role.speed??1,.65,1.6,.01,'×','0.65×','1.60×')}${rangeField('gain','音量',role.gain??0,-18,12,.1,' dB','−18 dB','+12 dB')}${rangeField('pause','句尾停顿',role.pause??250,0,2500,5,' ms','0 ms','2500 ms')}<div class="role-help">${icon('info')}<span>混音在合成后处理，不改变人物演绎。语速与停顿会影响成品时长。</span></div><button class="role-remove" id="remove-role">删除角色</button></div>`;
+  $('#role-editor').innerHTML = `<div class="role-form"><div class="role-intro"><div class="role-avatar" style="color:${roleColor(role)}">${escapeHTML(role.name.slice(0,1))}</div><div><strong>${escapeHTML(role.name)}</strong><span>本章 ${counts.get(role.id) || 0} 句台词</span></div></div><div class="two-fields"><label class="field">角色名称<input data-role-field="name" value="${escapeHTML(role.name)}" maxlength="40"></label><label class="field">性别<select data-role-field="gender">${['男','女','中性'].map(gender=>`<option ${gender===role.gender?'selected':''}>${gender}</option>`).join('')}</select></label></div><label class="field">音色特征<input data-role-field="voice" maxlength="300" value="${escapeHTML(role.voice)}" placeholder="如：成年男中音，沉稳、温暖"></label><label class="field">角色人设<textarea data-role-field="traits" maxlength="300" rows="2" placeholder="描述年龄、性格和常态情绪">${escapeHTML(role.traits)}</textarea></label><div class="form-section-title">声线与演绎</div><label class="field">固定随机种子<input type="number" data-role-field="seed" min="0" max="2147483647" step="1" value="${Number(role.seed)||0}"></label><p class="help-text">音色和人设用于制作角色参考音，固定随机种子可提高同角色的一致性。</p><div class="form-section-title">后期混音</div>${rangeField('speed','语速',role.speed??1,.65,1.6,.01,'×','0.65×','1.60×')}${rangeField('gain','音量',role.gain??0,-18,12,.1,' dB','−18 dB','+12 dB')}${rangeField('pause','句尾停顿',role.pause??250,0,2500,5,' ms','0 ms','2500 ms')}<div class="role-help">${icon('info')}<span>混音在合成后处理，不改变人物演绎。语速与停顿会影响成品时长。</span></div><button class="role-remove" id="remove-role">删除角色</button></div>`;
   $('#remove-role').onclick = () => removeRole(role.id);
   const dialogueButton = document.createElement('button');
   dialogueButton.className = 'button role-dialogue';
+  dialogueButton.disabled = !counts.has(role.id);
   dialogueButton.innerHTML = `${icon('script')}查看此人物台词`;
-  dialogueButton.onclick = () => showRoleDialogue(role.id);
+  dialogueButton.onclick = () => {
+    if (dialog.open) dialog.close();
+    showRoleDialogue(role.id);
+  };
   $('.role-intro', $('#role-editor')).after(dialogueButton);
   const sample = validMedia(state.roleSamples?.[role.id]);
   if (sample) {
@@ -814,7 +829,7 @@ $('#role-tabs').onclick = event => {
 };
 $('#role-editor').addEventListener('input', event => {
   const key = event.target.dataset.roleField,
-    role = selectedRoleData();
+    role = state.roles.find(item => item.id === $('#role-editor').dataset.role);
   if (!key || !role) return;
   let value = event.target.value;
   if (['seed', 'speed', 'gain', 'pause'].includes(key)) {
@@ -838,12 +853,38 @@ $('#role-editor').addEventListener('input', event => {
 });
 $('#role-editor').addEventListener('change', event => {
   const key = event.target.dataset.roleField;
+  const role = state.roles.find(item => item.id === $('#role-editor').dataset.role);
+  if (!role) return;
   if (key === 'name') {
-    const role = selectedRoleData();
     role.name = role.name.trim() || '未命名角色';
-    renderRoles();
+    event.target.value = role.name;
+    $('.role-intro strong', $('#role-editor')).textContent = role.name;
+    $('.role-avatar', $('#role-editor')).textContent = role.name.slice(0,1);
+    const tab = $(`[data-role="${CSS.escape(role.id)}"]`, $('#role-tabs'));
+    if (tab) tab.textContent = role.name;
     renderLines();
-  } else if (key === 'seed') event.target.value = selectedRoleData().seed;
+  } else if (key === 'seed') event.target.value = role.seed;
+});
+
+function openBookRole(roleId) {
+  const dialog = $('#book-role-dialog');
+  dialog.dataset.role = roleId;
+  dialog.append($('#role-editor'));
+  dialog.showModal();
+  renderRoles();
+  $('[data-role-field="name"]', dialog).select();
+}
+$('#book-role-dialog').addEventListener('close', () => {
+  const active = document.activeElement;
+  const edited = $('#book-role-dialog').dataset.role;
+  $('.role-panel').append($('#role-editor'));
+  renderRoles();
+  if (currentView === 'roles') {
+    renderRoleCards();
+    if (active?.dataset.editRole) {
+      $(`[data-edit-role="${CSS.escape(edited)}"]`)?.focus();
+    }
+  }
 });
 
 function addRole(open = true) {
@@ -860,17 +901,10 @@ function addRole(open = true) {
     seed: Math.floor(Math.random() * 1000000),
     color: palette[state.roles.length % palette.length]
   });
-  selectedRole = id;
   change();
   if (open) {
-    setView('script');
-    renderRoles();
     renderLines();
-    $('#role-panel-title').scrollIntoView({
-      block: 'start',
-      behavior: 'smooth'
-    });
-    $('[data-role-field="name"]').select();
+    openBookRole(id);
   }
   return id;
 }
@@ -888,6 +922,7 @@ async function removeRole(id) {
     if (line.role === id) line.role = replacement.id;
   });
   state.roles = state.roles.filter(role => role.id !== id);
+  if ($('#book-role-dialog').open) $('#book-role-dialog').close();
   selectedRole = replacement.id;
   change();
   renderRoles();
@@ -896,7 +931,8 @@ async function removeRole(id) {
 }
 
 function renderRoleCards() {
-  $('#roles-grid').innerHTML = state.roles.map(role => `<article class="role-card"><div class="role-intro"><div class="role-avatar" style="color:${roleColor(role)}">${escapeHTML(role.name.slice(0,1))}</div><div><strong>${escapeHTML(role.name)}</strong><span>${escapeHTML(role.gender)} · ${state.lines.filter(line=>line.role===role.id).length} 句台词</span></div></div><p>${escapeHTML(role.voice)}${role.traits?`<br>${escapeHTML(role.traits)}`:''}</p><div class="role-stats"><span>${Number(role.speed??1).toFixed(2)}× 语速</span><span>${Number(role.gain??0)} dB</span><span>${Number(role.pause??250)} ms 停顿</span></div><div class="role-card-actions"><button class="button" data-show-dialogue="${escapeHTML(role.id)}">查看台词 ${icon('script')}</button><button class="button subtle" data-edit-role="${escapeHTML(role.id)}">编辑声线 ${icon('chevron')}</button></div></article>`).join('') || '<div class="empty-state">还没有角色。点击「新增角色」开始。</div>';
+  const counts = chapterRoleCounts();
+  $('#roles-grid').innerHTML = state.roles.map(role => `<article class="role-card"><div class="role-intro"><div class="role-avatar" style="color:${roleColor(role)}">${escapeHTML(role.name.slice(0,1))}</div><div><strong>${escapeHTML(role.name)}</strong><span>${role.gender ? escapeHTML(role.gender) + ' · ' : ''}本章 ${counts.get(role.id) || 0} 句台词</span></div></div><p>${escapeHTML(role.voice)}${role.traits?`<br>${escapeHTML(role.traits)}`:''}</p><div class="role-stats"><span>${Number(role.speed??1).toFixed(2)}× 语速</span><span>${Number(role.gain??0)} dB</span><span>${Number(role.pause??250)} ms 停顿</span></div><div class="role-card-actions"><button class="button" data-show-dialogue="${escapeHTML(role.id)}" ${counts.has(role.id) ? '' : 'disabled'}>查看台词 ${icon('script')}</button><button class="button subtle" data-edit-role="${escapeHTML(role.id)}">编辑声线 ${icon('chevron')}</button></div></article>`).join('') || '<div class="empty-state">还没有角色。点击「新增角色」开始。</div>';
 }
 function showRoleDialogue(roleId) {
   dialogueRole = roleId;
@@ -913,15 +949,7 @@ $('#roles-grid').onclick = event => {
   const dialogue = event.target.closest('[data-show-dialogue]');
   if (dialogue) return showRoleDialogue(dialogue.dataset.showDialogue);
   const button = event.target.closest('[data-edit-role]');
-  if (button) {
-    selectedRole = button.dataset.editRole;
-    setView('script');
-    renderRoles();
-    $('#role-panel-title').scrollIntoView({
-      block: 'start',
-      behavior: 'smooth'
-    });
-  }
+  if (button) openBookRole(button.dataset.editRole);
 };
 
 function renderModels() {

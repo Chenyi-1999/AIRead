@@ -135,8 +135,11 @@ def run():
 
             # Role creation and referenced-role deletion leave valid line references.
             page.locator("#add-role").click()
+            expect(page.locator("#book-role-dialog")).to_be_visible()
             page.locator('[data-role-field="name"]').fill("测试角色")
             page.locator('[data-role-field="name"]').press("Tab")
+            page.locator("#close-book-role").click()
+            expect(page.locator("#book-role-dialog")).not_to_be_visible()
             page.locator(".speaker-picker select").first.select_option(label="测试角色")
             page.locator("#remove-role").click()
             page.locator("#confirm-yes").click()
