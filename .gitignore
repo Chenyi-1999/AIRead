@@ -1,0 +1,15 @@
+.codex-attachments/
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.mp3
+*.wav
+*.epub
+/studio/data/
+/studio/edge/
+/studio/qwen-cpu/
+/studio/zipvoice/
+/studio/web/tests/artifacts/
+/studio/books/laoshiren_ch208.json

@@ -1,0 +1,1026 @@
+"""Loopback-only studio API. Authentication belongs to the outer reverse proxy.
+
+Invariants: state revisions are monotonic; each job owns an immutable state
+snapshot; a single worker calls the renderer; only published MP3 paths are served.
+All durable metadata changes are serialized and replaced atomically in one file.
+"""
+
+import copy
+from contextlib import contextmanager
+import errno
+import importlib
+import json
+import math
+import mimetypes
+import os
+from pathlib import Path
+import queue
+import re
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlsplit
+import uuid
+
+try:
+    from . import engine
+    from .library import Book, SAFE_ID, fingerprint, segment
+except ImportError:
+    import engine
+    from library import Book, SAFE_ID, fingerprint, segment
+
+
+HERE = Path(__file__).resolve().parent
+STATE_LIMIT = 4 * 1024 * 1024
+IMPORT_LIMIT = 32 * 1024 * 1024
+JOB_ID = re.compile(r"^[0-9a-f]{32}$")
+_WINDOWS = os.name == "nt"
+
+
+@contextmanager
+def single_instance(data_dir):
+    """Hold an OS lock before loading/mutating state; never unlink its inode."""
+    directory = Path(data_dir).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    handle = (directory / ".studio.lock").open("a+b")
+    acquired = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            if os.fstat(handle.fileno()).st_size == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as error:
+                raise RuntimeError("Another studio process already owns AIREAD_DATA") from error
+        else:
+            import fcntl
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                raise RuntimeError("Another studio process already owns AIREAD_DATA") from error
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            if os.name == "nt":
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+
+@contextmanager
+def render_resource_lock(data_dir, on_wait=None):
+    """Share the project's synthesis CPU with its offline recording runner."""
+    if _WINDOWS:
+        # Windows deployments already serialize synthesis through the sole
+        # Studio worker; the offline runner's POSIX flock protocol is absent.
+        yield False
+        return
+    import fcntl
+
+    directory = Path(data_dir).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    handle = (directory / "render-resource.lock").open("a+b")
+    acquired = False
+    waited = False
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            waited = True
+            if on_wait is not None:
+                on_wait()
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            acquired = True
+        yield waited
+    finally:
+        if acquired:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+
+class APIError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def text(value, field, limit, empty=True):
+    if not isinstance(value, str) or len(value) > limit or (not empty and not value.strip()):
+        raise APIError(400, "Invalid " + field)
+    if "\x00" in value:
+        raise APIError(400, "Invalid " + field)
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        raise APIError(400, "Invalid UTF-8 in " + field)
+    return value
+
+
+def number(value, field, low, high, integer=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise APIError(400, "Invalid " + field)
+    if not low <= value <= high or not math.isfinite(value):
+        raise APIError(400, "Invalid " + field)
+    if integer and not isinstance(value, int):
+        raise APIError(400, "Invalid " + field)
+    return value
+
+
+def validate_state(value):
+    if not isinstance(value, dict):
+        raise APIError(400, "State must be an object")
+    result = {
+        "rev": number(value.get("rev"), "revision", 0, 2 ** 53 - 1, True),
+        "title": text(value.get("title"), "title", 300),
+        "chapter": text(value.get("chapter"), "chapter", 300),
+        "model": value.get("model"),
+    }
+    if result["model"] not in ("q4", "q8", "zipvoice", "qwen3"):
+        raise APIError(400, "Invalid model")
+    roles, lines = value.get("roles"), value.get("lines")
+    if not isinstance(roles, list) or not 1 <= len(roles) <= 64:
+        raise APIError(400, "Provide between 1 and 64 roles")
+    if not isinstance(lines, list) or len(lines) > 10000:
+        raise APIError(400, "Too many lines")
+    result["roles"], result["lines"] = [], []
+    role_ids, line_ids = set(), set()
+    for role in roles:
+        if not isinstance(role, dict):
+            raise APIError(400, "Invalid role")
+        role_id = text(role.get("id"), "role ID", 100, False)
+        if role_id in role_ids:
+            raise APIError(400, "Duplicate role ID")
+        role_ids.add(role_id)
+        traits = text(role.get("traits", ""), "traits", 300)
+        result["roles"].append({
+            "id": role_id,
+            "name": text(role.get("name"), "role name", 80, False),
+            "gender": text(role.get("gender", ""), "gender", 40),
+            "voice": text(role.get("voice", ""), "voice", 300),
+            "traits": traits,
+            "speed": number(role.get("speed"), "speed", .65, 1.6),
+            "gain": number(role.get("gain"), "gain", -18, 12),
+            "pause": number(role.get("pause"), "pause", 0, 2500, True),
+            "seed": number(role.get("seed"), "seed", 0, 2147483647, True),
+            # This is inert data. The UI must apply color through a style property.
+            "color": text(role.get("color", "#c59b62"), "color", 100),
+        })
+    for line in lines:
+        if not isinstance(line, dict):
+            raise APIError(400, "Invalid line")
+        line_id = text(line.get("id"), "line ID", 100, False)
+        if line_id in line_ids:
+            raise APIError(400, "Duplicate line ID")
+        line_ids.add(line_id)
+        if not isinstance(line.get("role"), str) or line["role"] not in role_ids:
+            raise APIError(400, "Unknown line role")
+        result["lines"].append({
+            "id": line_id, "role": line["role"],
+            "text": text(line.get("text"), "line text", 20000),
+            "direction": text(line.get("direction", ""), "direction", 2000),
+        })
+    return result
+
+
+class Studio:
+    def __init__(self, data_dir, model_root, renderer=None, start_worker=True):
+        self.data_dir = Path(data_dir).resolve()
+        self.model_root = Path(model_root).resolve()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.store_path = self.data_dir / "studio.json"
+        self.lock = threading.RLock()
+        self.queue = queue.Queue()
+        self.renderer = renderer
+        self.worker = None
+        if self.store_path.exists():
+            with self.store_path.open(encoding="utf-8") as handle:
+                self.store = json.load(handle)
+            self.store["state"] = validate_state(self.store["state"])
+            if not isinstance(self.store.get("jobs"), list):
+                raise ValueError("Invalid persisted jobs")
+        else:
+            seed_path = HERE / "seed.json"
+            if seed_path.exists():
+                with seed_path.open(encoding="utf-8") as handle:
+                    seed = json.load(handle)
+            else:
+                seed = {"rev": 0, "title": "有声书工作台", "chapter": "第一章",
+                        "model": "q4", "roles": [{"id": "narrator", "name": "旁白",
+                        "gender": "", "voice": "", "traits": "", "speed": 1,
+                        "gain": 0, "pause": 300, "seed": 42, "color": "#c59b62"}],
+                        "lines": []}
+            seed.setdefault("rev", 0)
+            self.store = {"state": validate_state(seed), "preview": seed.get("preview"), "jobs": []}
+        # A crashed synthesis cannot safely resume midway or silently be repeated.
+        for job in self.store["jobs"]:
+            if job.get("status") in ("queued", "running"):
+                job.update(status="failed", error="任务因服务重启中断，请重新生成")
+        self.book = None
+        manifest = self.data_dir / "library-book.json"
+        if manifest.is_file():
+            self.book = Book(manifest)
+            base = {"rev": 0, "title": self.book.title, "chapter": "", "model": "q8",
+                    "roles": self.book.roles, "lines": []}
+            validate_state(base)
+            for chapter in self.book.chapters.values():
+                if "lines" in chapter:
+                    validate_state(dict(base, chapter=chapter["name"], lines=chapter["lines"]))
+            library = self.store.get("library")
+            if library and library["id"] != self.book.id:
+                raise ValueError("Library ID changed; preserve/migrate the existing library explicitly")
+            if not library:
+                # Keep the original editable demo as well as its published audio.
+                self.store["library"] = {"id": self.book.id, "activeChapterId": None,
+                    "roles": copy.deepcopy(self.book.roles), "chapters": {},
+                    "previousState": copy.deepcopy(self.store["state"]),
+                    "previousPreview": copy.deepcopy(self.store.get("preview"))}
+            elif any(chapter_id not in self.book.chapters for chapter_id in library["chapters"]):
+                raise ValueError("Manifest removed a saved library chapter")
+        self._save()
+        if start_worker:
+            self.worker = threading.Thread(target=self._work, daemon=True, name="studio-renderer")
+            self.worker.start()
+
+    def _save(self):
+        temporary = self.store_path.with_suffix(".tmp")
+        with temporary.open("w", encoding="utf-8") as handle:
+            json.dump(self.store, handle, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temporary), str(self.store_path))
+
+    def models(self):
+        models = [{"id": kind, "label": label,
+                 "available": (self.model_root / "models" / filename).is_file()}
+                for kind, label, filename in (
+                    ("q4", "Breeze 2 · Q4", "breeze-tts-2-q4_k.gguf"),
+                    ("q8", "Breeze 2 · Q8", "breeze-tts-2-q8_0.gguf"))]
+        zip_root = self.model_root / "studio" / "zipvoice"
+        interpreters = [zip_root / directory / executable for directory in ("venv", ".venv")
+                        for executable in ("bin/python", "Scripts/python.exe")]
+        zip_ready = ((zip_root / "model" / "ready").is_file() and
+                     any(path.is_file() for path in interpreters))
+        models.append({"id": "zipvoice", "label": "ZipVoice 声线复用 · CPU", "available": zip_ready})
+        try:
+            engine.qwen_files(self.model_root)
+            qwen_ready = True
+        except RuntimeError:
+            qwen_ready = False
+        models.append({"id": "qwen3", "label": "Qwen3 全角色 · CPU", "available": qwen_ready})
+        return models
+
+    def _public_jobs(self):
+        return [copy.deepcopy({key: value for key, value in job.items() if key != "snapshot"})
+                for job in reversed(self.store["jobs"])]
+
+    def voice_sample(self, role):
+        if not SAFE_ID.fullmatch(role["id"]):
+            return None
+        if self.store["state"]["model"] == "qwen3" or engine.qwen_cast_role(role, self.data_dir):
+            identity, _ = engine._identity(role)
+            target = self.data_dir / "voice-anchors" / identity / "sample.mp3"
+            url = "/audio/voices/" + role["id"] + "/" + identity + ".mp3"
+        else:
+            target = self.data_dir / "voice-samples" / (role["id"] + ".mp3")
+            url = "/audio/voices/" + role["id"] + ".mp3"
+        return (url, target) if target.is_file() else None
+
+    def state(self):
+        with self.lock:
+            result = copy.deepcopy(self.store["state"])
+            result.update(preview=copy.deepcopy(self.store.get("preview")),
+                          models=self.models(), jobs=self._public_jobs())
+            library = self.store.get("library")
+            result.update(chapterId=library.get("activeChapterId") if library else None,
+                          libraryId=library["id"] if library else None)
+            if self.book and result["chapterId"]:
+                _, published = self._chapter_jobs(result["chapterId"])
+                result["preview"] = self._chapter_preview(result["chapterId"],
+                                                          published.get(result["chapterId"]), result)
+            result["roleSamples"] = {}
+            for role in result["roles"]:
+                sample = self.voice_sample(role)
+                if sample:
+                    result["roleSamples"][role["id"]] = sample[0]
+            return result
+
+    def library(self):
+        with self.lock:
+            result, _, published = self._catalog_metadata()
+            for row in result["chapters"]:
+                preview = self._chapter_preview(row["id"], published.get(row["id"]))
+                if preview:
+                    row["preview"] = preview
+            return result
+
+    def _chapter_jobs(self, chapter_id=None):
+        """Index available chapter audio in one pass without reading manuscripts."""
+        latest, published = {}, {}
+        if self.book is None:
+            return latest, published
+        for job in reversed(self.store["jobs"]):
+            target = job.get("chapterId")
+            if (job.get("libraryId") != self.book.id or job.get("kind") != "chapter"
+                    or target not in self.book.chapters or (chapter_id is not None and target != chapter_id)):
+                continue
+            latest.setdefault(target, job)
+            if target not in published and self._published_chapter(job):
+                published[target] = job
+            if chapter_id is not None and target in published:
+                break
+        return latest, published
+
+    def _chapter_metadata(self, chapter_id, latest, published):
+        chapter = self.book.chapters[chapter_id]
+        saved = self.store["library"]["chapters"].get(chapter_id)
+        chapter_number = re.search(r"[-_]([0-9]+)$", chapter_id)
+        return {"id": chapter_id, "name": chapter["name"], "charCount": len(chapter["text"]),
+                "chapterNumber": int(chapter_number[1]) if chapter_number else None,
+                "prepared": bool(saved), "lineCount": len(saved["state"]["lines"]) if saved else
+                len(chapter["lines"]) if "lines" in chapter else None,
+                "unassignedQuotes": saved.get("unassignedQuotes", 0) if saved else None,
+                "audioStatus": "generated" if published else "ungenerated",
+                "status": latest["status"] if latest else "unrendered"}
+
+    def _catalog_metadata(self):
+        latest, published = self._chapter_jobs()
+        rows = [self._chapter_metadata(chapter_id, latest.get(chapter_id), published.get(chapter_id))
+                for chapter_id in self.book.chapters] if self.book else []
+        result = {"id": self.book.id if self.book else None, "title": self.book.title if self.book else "",
+                  "activeChapterId": self.store.get("library", {}).get("activeChapterId") if self.book else None,
+                  "chapters": rows,
+                  "counts": {"all": len(rows), "generated": len(published),
+                             "ungenerated": len(rows) - len(published)}}
+        return result, latest, published
+
+    def _chapter_preview(self, chapter_id, published, state=None):
+        """Use the same playable render and content identity in every interface."""
+        if published is None:
+            return None
+        if state is None:
+            state, _ = self._read_chapter(chapter_id)
+        snapshot = published.get("snapshot")
+        if not isinstance(snapshot, dict):
+            snapshot = {}
+        source_hash = published.get("contentHash")
+        if not source_hash and snapshot:
+            try:
+                source_hash = fingerprint(snapshot)
+            except (KeyError, TypeError):
+                pass
+        stale = fingerprint(state) != source_hash if source_hash else None
+        url = "/audio/" + published["id"] + ".mp3"
+        saved = self.store["library"]["chapters"].get(chapter_id)
+        previous = saved.get("preview") if saved else None
+        preview = copy.deepcopy(previous) if previous and previous.get("url") == url else {}
+        preview.update(url=url, jobId=published["id"], duration=published.get("duration"),
+                       title=published.get("chapter", state["chapter"]), contentHash=source_hash, stale=stale,
+                       rev=state["rev"] if stale is False else snapshot.get("rev"))
+        return preview
+
+    def _published_chapter(self, job):
+        """An unsuccessful retry never hides a previously published chapter."""
+        job_id = job.get("id")
+        if (job.get("status") != "done" or not isinstance(job_id, str)
+                or not JOB_ID.fullmatch(job_id) or job.get("chapterId") not in self.book.chapters):
+            return False
+        target = (self.data_dir / "jobs" / job_id / "audio.mp3").resolve()
+        try:
+            target.relative_to(self.data_dir)
+            return target.is_file() and target.stat().st_size > 0
+        except (ValueError, OSError):
+            return False
+
+    def _read_chapter(self, chapter_id):
+        """Materialize one chapter without selecting it or writing durable state.
+
+        Callers hold self.lock so shared cast and manuscript form one snapshot.
+        Unprepared chapters use the same deterministic segmentation as the editor.
+        """
+        if self.book is None or chapter_id not in self.book.chapters:
+            raise APIError(404, "Unknown library chapter")
+        library = self.store["library"]
+        saved = library["chapters"].get(chapter_id)
+        if saved:
+            return self._chapter_state(chapter_id), saved.get("unassignedQuotes", 0)
+        chapter = self.book.chapters[chapter_id]
+        if "lines" in chapter:
+            lines, unassigned = copy.deepcopy(chapter["lines"]), 0
+        else:
+            lines, unassigned = segment(chapter["text"], library["roles"], chapter_id)
+        state = {"rev": self.store["state"]["rev"], "title": self.book.title,
+                 "chapter": chapter["name"], "model": self.book.model or self.store["state"]["model"],
+                 "roles": copy.deepcopy(library["roles"]), "lines": lines}
+        return state, unassigned
+
+    def chapter_catalog(self, query):
+        with self.lock:
+            result, _, published = self._catalog_metadata()
+            rows = result.pop("chapters")
+            audio_status = query.get("audioStatus", "all")
+            if audio_status not in ("all", "generated", "ungenerated"):
+                raise APIError(400, "Invalid audioStatus")
+            search = query.get("q", "").strip().casefold()
+            numeric_query = int(search) if re.fullmatch(r"[0-9]+", search) else None
+            has_matching_chapter = numeric_query is not None and any(row["chapterNumber"] == numeric_query for row in rows)
+            rows = [dict(row, number=index + 1) for index, row in enumerate(rows)
+                    if (audio_status == "all" or row["audioStatus"] == audio_status)
+                    and (not search or (numeric_query is None and search in row["name"].casefold())
+                         or (numeric_query is not None and numeric_query ==
+                             (row["chapterNumber"] if has_matching_chapter else index + 1)))]
+            result["libraryId"] = result.pop("id")
+            result.update(self._page(rows, query, 50, 200))
+            result["chapters"] = result.pop("items")
+            for row in result["chapters"]:
+                preview = self._chapter_preview(row["id"], published.get(row["id"]))
+                if preview:
+                    row["preview"] = preview
+            return result
+
+    def chapter_detail(self, chapter_id, query):
+        with self.lock:
+            state, unassigned = self._read_chapter(chapter_id)
+            role_id = query.get("roleId", "")
+            if role_id and not any(role["id"] == role_id for role in state["roles"]):
+                raise APIError(400, "Unknown roleId")
+            search = query.get("q", "").strip().casefold()
+            counts = dict.fromkeys((role["id"] for role in state["roles"]), 0)
+            rows = []
+            for index, line in enumerate(state["lines"]):
+                counts[line["role"]] += 1
+                if (not role_id or line["role"] == role_id) and (not search or search in line["text"].casefold()):
+                    rows.append(dict(line, number=index + 1))
+            latest, published = self._chapter_jobs(chapter_id)
+            chapter = self._chapter_metadata(chapter_id, latest.get(chapter_id), published.get(chapter_id))
+            preview = self._chapter_preview(chapter_id, published.get(chapter_id), state)
+            if preview:
+                chapter["preview"] = preview
+            chapter.update(lineCount=len(state["lines"]), unassignedQuotes=unassigned)
+            result = {"libraryId": self.book.id, "chapter": chapter,
+                      "rev": state["rev"], "model": state["model"],
+                      "roles": [dict(role, lineCount=counts[role["id"]]) for role in state["roles"]]}
+            result.update(self._page(rows, query, 100, 500))
+            result["lines"] = result.pop("items")
+            return result
+
+    @staticmethod
+    def _page(rows, query, default_limit, maximum_limit):
+        values = {}
+        for name, default, low, high in (("offset", 0, 0, 10 ** 7),
+                                          ("limit", default_limit, 1, maximum_limit)):
+            value = query.get(name, str(default))
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,8}", value) or not low <= int(value) <= high:
+                raise APIError(400, "Invalid " + name)
+            values[name] = int(value)
+        offset, limit = values["offset"], values["limit"]
+        return {"items": rows[offset:offset + limit], "total": len(rows),
+                "offset": offset, "limit": limit, "hasMore": offset + limit < len(rows)}
+
+    def _chapter_state(self, chapter_id):
+        library = self.store["library"]
+        saved = library["chapters"][chapter_id]["state"]
+        return dict(copy.deepcopy(saved), rev=self.store["state"]["rev"],
+                    roles=copy.deepcopy(library["roles"]))
+
+    def _retain_active(self):
+        library = self.store.get("library")
+        if not library or not library.get("activeChapterId"):
+            return
+        saved = library["chapters"][library["activeChapterId"]]
+        saved["state"] = {key: copy.deepcopy(value) for key, value in self.store["state"].items()
+                          if key not in ("roles", "rev")}
+        saved["preview"] = copy.deepcopy(self.store.get("preview"))
+
+    def open_chapter(self, payload):
+        if not isinstance(payload, dict):
+            raise APIError(400, "Invalid chapter request")
+        revision = number(payload.get("rev"), "revision", 0, 2 ** 53 - 1, True)
+        chapter_id = payload.get("chapterId")
+        with self.lock:
+            if self.book is None or not isinstance(chapter_id, str) or chapter_id not in self.book.chapters:
+                raise APIError(404, "Unknown library chapter")
+            if revision != self.store["state"]["rev"]:
+                raise APIError(409, "内容已更新，请保存或刷新后重试")
+            library = self.store["library"]
+            if chapter_id == library["activeChapterId"]:
+                return self.state()
+            # Keep job objects stable: the renderer holds references while this
+            # transaction runs under the lock, and resumes after rollback.
+            previous = {"state": self.store["state"], "preview": self.store.get("preview"),
+                        "library": copy.deepcopy(library)}
+            try:
+                if library["activeChapterId"] is None:
+                    library["previousState"] = copy.deepcopy(self.store["state"])
+                    library["previousPreview"] = copy.deepcopy(self.store.get("preview"))
+                self._retain_active()
+                if chapter_id not in library["chapters"]:
+                    chapter = self.book.chapters[chapter_id]
+                    if "lines" in chapter:
+                        lines, unassigned = copy.deepcopy(chapter["lines"]), 0
+                    else:
+                        lines, unassigned = segment(chapter["text"], library["roles"], chapter_id)
+                    clean = validate_state({"rev": revision, "title": self.book.title,
+                        "chapter": chapter["name"], "model": self.book.model or self.store["state"]["model"],
+                        "roles": library["roles"], "lines": lines})
+                    library["chapters"][chapter_id] = {"state": {key: value for key, value in clean.items()
+                        if key not in ("roles", "rev")}, "preview": None, "unassignedQuotes": unassigned}
+                library["activeChapterId"] = chapter_id
+                self.store["state"] = self._chapter_state(chapter_id)
+                self.store["state"]["rev"] = revision + 1
+                _, published = self._chapter_jobs(chapter_id)
+                self.store["preview"] = self._chapter_preview(chapter_id, published.get(chapter_id), self.store["state"])
+                self._save()
+            except Exception:
+                self.store.update(previous)
+                raise
+            return self.state()
+
+    def put_state(self, payload):
+        clean = validate_state(payload)
+        with self.lock:
+            if clean["rev"] != self.store["state"]["rev"]:
+                raise APIError(409, "内容已更新，请刷新后重试")
+            library = self.store.get("library")
+            active = library.get("activeChapterId") if library else None
+            if "chapterId" in payload and payload["chapterId"] != active:
+                raise APIError(409, "章节已切换，请刷新后重试")
+            if active:
+                role_ids = {role["id"] for role in clean["roles"]}
+                if any(line["role"] not in role_ids for chapter_id, chapter in library["chapters"].items()
+                       if chapter_id != active for line in chapter["state"]["lines"]):
+                    raise APIError(400, "其他章节仍在使用该角色，请保留角色")
+                if any(line["role"] not in role_ids for chapter_id, chapter in self.book.chapters.items()
+                       if chapter_id != active and chapter_id not in library["chapters"] for line in chapter.get("lines", [])):
+                    raise APIError(400, "预设章节仍在使用该角色，请保留角色")
+            clean["rev"] += 1
+            previous = {"state": self.store["state"]}
+            if library:
+                previous["library"] = copy.deepcopy(library)
+            self.store["state"] = clean
+            try:
+                if active:
+                    library["roles"] = copy.deepcopy(clean["roles"])
+                    self._retain_active()
+                self._save()
+            except Exception:
+                self.store.update(previous)
+                raise
+            return self.state()
+
+    def jobs(self):
+        with self.lock:
+            return {"jobs": self._public_jobs()}
+
+    def cues(self, job_id):
+        """Return playback offsets only for a published, immutable render."""
+        with self.lock:
+            job = next((job for job in self.store["jobs"] if job["id"] == job_id and job["status"] == "done"), None)
+            if job is None or not JOB_ID.fullmatch(job_id):
+                raise APIError(404, "Cue mapping unavailable")
+            audio = self.data_dir / "jobs" / job_id / "audio.mp3"
+            snapshot = job.get("snapshot")
+            if (not audio.is_file() or audio.stat().st_size == 0 or not isinstance(snapshot, dict)
+                    or not isinstance(snapshot.get("lines"), list)):
+                raise APIError(404, "Cue mapping unavailable")
+            duration = job["duration"]
+            line_ids = {line["id"] for line in snapshot["lines"]}
+            result = {"jobId": job_id, "url": "/audio/" + job_id + ".mp3",
+                      "chapterId": job.get("chapterId"), "libraryId": job.get("libraryId")}
+        source = self.data_dir / "jobs" / job_id / "qc.json"
+        if not source.is_file() or source.stat().st_size > 8 * 1024 * 1024:
+            raise APIError(404, "Cue mapping unavailable")
+        try:
+            with source.open(encoding="utf-8") as handle:
+                qc = json.load(handle)
+            rows = qc["cues"]
+            if not isinstance(rows, list) or len(rows) > 10000:
+                raise ValueError("Invalid cue count")
+            clean = []
+            for index, cue in enumerate(rows):
+                if cue["lineId"] not in line_ids or not isinstance(cue.get("pauseOnly"), bool):
+                    raise ValueError("Invalid cue")
+                start = number(cue["start"], "cue start", 0, duration + .05)
+                end = number(cue["end"], "cue end", start, duration + .05)
+                row = {"index": index, "lineId": cue["lineId"],
+                       "roleId": text(cue["roleId"], "cue role", 100, False),
+                       "start": start, "end": end, "pauseOnly": cue["pauseOnly"]}
+                if cue.get("speechDuration") is not None:
+                    row["speechDuration"] = number(cue["speechDuration"], "speech duration", 0, end - start + .05)
+                clean.append(row)
+            result["cues"] = clean
+            return result
+        except (ValueError, KeyError, TypeError, APIError) as error:
+            raise APIError(422, "Cue mapping is invalid") from error
+
+    def create_job(self, payload):
+        if not isinstance(payload, dict) or payload.get("kind") not in ("line", "chapter"):
+            raise APIError(400, "Invalid job kind")
+        revision = number(payload.get("rev"), "revision", 0, 2 ** 53 - 1, True)
+        with self.lock:
+            state = self.store["state"]
+            if revision != state["rev"]:
+                raise APIError(409, "内容已更新，请保存后重试")
+            lines = state["lines"]
+            line_id = payload.get("lineId")
+            if payload["kind"] == "line":
+                lines = [line for line in lines if line["id"] == line_id]
+                if not lines:
+                    raise APIError(400, "Unknown line ID")
+            if not any(line["text"].strip() for line in lines):
+                raise APIError(400, "没有可生成的台词")
+            if len(lines) > 800 or sum(len(line["text"].strip()) for line in lines) > 40000:
+                raise APIError(422, "每次最多生成800条台词、40000字，请缩短章节或逐句生成")
+            if any(len(line["text"].strip()) > 2400 or len(line["direction"].strip()) > 300 for line in lines):
+                raise APIError(422, "单条台词最多2400字，表演指示最多300字，请拆分台词")
+            if not any(model["id"] == state["model"] and model["available"] for model in self.models()):
+                raise APIError(422, "所选模型尚未安装")
+            if sum(job["status"] in ("queued", "running") for job in self.store["jobs"]) >= 32:
+                raise APIError(429, "任务队列已满")
+            job_id = uuid.uuid4().hex
+            job = {"id": job_id, "kind": payload["kind"], "status": "queued",
+                   "progress": 0, "total": len(lines), "label": "等待生成",
+                   "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                   "model": state["model"], "snapshot": copy.deepcopy(state)}
+            library = self.store.get("library")
+            if library and library.get("activeChapterId"):
+                job.update(libraryId=library["id"], chapterId=library["activeChapterId"],
+                           chapter=state["chapter"], contentHash=fingerprint(state))
+            if payload["kind"] == "line":
+                job["lineId"] = line_id
+            self.store["jobs"].append(job)
+            try:
+                self._save()
+            except Exception:
+                self.store["jobs"].pop()
+                raise
+            self.queue.put(job_id)
+            return {"id": job_id}
+
+    def _work(self):
+        while True:
+            job_id = self.queue.get()
+            try:
+                self._render(job_id)
+            except Exception:
+                # A storage failure must not kill the sole consumer forever.
+                # If storage recovers, subsequent jobs may still be processed.
+                with self.lock:
+                    job = next(job for job in self.store["jobs"] if job["id"] == job_id)
+                    job.update(status="failed", label="生成失败", error="任务记录写入失败，请检查存储空间")
+            finally:
+                self.queue.task_done()
+
+    def _render(self, job_id):
+        with self.lock:
+            job = next(job for job in self.store["jobs"] if job["id"] == job_id)
+            job.update(status="running", label="准备模型")
+            snapshot = copy.deepcopy(job["snapshot"])
+            self._save()
+        job_dir = self.data_dir / "jobs" / job_id
+        try:
+            job_dir.mkdir(parents=True, exist_ok=True)
+            def progress(current, total, label):
+                current = number(current, "progress", 0, 1000000)
+                total = number(total, "total", 1, 1000000)
+                with self.lock:
+                    job.update(progress=min(current, total), total=total,
+                               label=text(str(label), "label", 300))
+                    self._save()
+            render = self.renderer or engine.render
+            def waiting_for_recording():
+                with self.lock:
+                    job.update(label="等待章节录制释放CPU")
+                    self._save()
+            with render_resource_lock(self.data_dir, waiting_for_recording) as waited:
+                if waited:
+                    with self.lock:
+                        job.update(label="准备模型")
+                        self._save()
+                result = render(snapshot, job["kind"], job.get("lineId"), job_dir, progress)
+            if not (job_dir / "audio.mp3").is_file() or (job_dir / "audio.mp3").stat().st_size == 0:
+                raise RuntimeError("生成器未产生音频")
+            duration = number(result.get("duration"), "duration", 0, 864000)
+            metrics = {key: number(result[key], key, 0, 10 ** 12)
+                       for key in ("elapsed", "peakMemoryMiB") if result.get(key) is not None}
+            for key in ("integratedLufs", "truePeakDbtp", "loudnessTargetLufs"):
+                if key in result:
+                    metrics[key] = number(result[key], key, -200, 100) if result[key] is not None else None
+            for key in ("cueCount", "cacheHits"):
+                if key in result:
+                    metrics[key] = number(result[key], key, 0, 1000000, True)
+            if "manualGainPreserved" in result:
+                if not isinstance(result["manualGainPreserved"], bool):
+                    raise ValueError("Invalid manual gain measurement")
+                metrics["manualGainPreserved"] = result["manualGainPreserved"]
+            if result.get("memoryMeasurement") is not None:
+                metrics["memoryMeasurement"] = text(result["memoryMeasurement"], "memory measurement", 100)
+            peaks = result.get("peaks")
+            if isinstance(peaks, list) and 0 < len(peaks) <= 256:
+                try:
+                    peaks = [float(number(value, "peak", 0, 1)) for value in peaks]
+                except APIError:
+                    peaks = None
+            else:
+                peaks = None
+            with self.lock:
+                previous_preview = self.store.get("preview")
+                chapter_record = None
+                previous_chapter_preview = None
+                job.update(status="done", label="生成完成", progress=job["total"],
+                           duration=duration, url="/audio/" + job_id + ".mp3")
+                job.update(metrics)
+                library = self.store.get("library")
+                if job["kind"] == "chapter" and job.get("chapterId") and library and job.get("libraryId") == library["id"]:
+                    chapter_record = library["chapters"].get(job["chapterId"])
+                    if chapter_record:
+                        previous_chapter_preview = chapter_record.get("preview")
+                preview = {"url": job["url"], "duration": duration,
+                                              "title": snapshot["chapter"] or snapshot["title"],
+                                              "rev": snapshot["rev"]}
+                if peaks is not None:
+                    preview["peaks"] = peaks
+                if chapter_record:
+                    # A chapter switch changes the global revision, not content.
+                    # Older renders remain accessible in jobs but cannot replace
+                    # a current chapter preview after manuscript/cast edits.
+                    if fingerprint(self._chapter_state(job["chapterId"])) == job["contentHash"]:
+                        preview["contentHash"] = job["contentHash"]
+                        chapter_record["preview"] = copy.deepcopy(preview)
+                        if library["activeChapterId"] == job["chapterId"]:
+                            preview["rev"] = self.store["state"]["rev"]
+                            self.store["preview"] = preview
+                elif not job.get("chapterId") and job["kind"] == "chapter" and not (library and library.get("activeChapterId")) and self.store["state"]["rev"] == snapshot["rev"]:
+                    self.store["preview"] = preview
+                try:
+                    self._save()
+                except Exception:
+                    self.store["preview"] = previous_preview
+                    if chapter_record:
+                        chapter_record["preview"] = previous_chapter_preview
+                    raise
+        except Exception as error:
+            with self.lock:
+                job.update(status="failed", label="生成失败", error=str(error)[:1000])
+                self._save()
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, studio, web_root=None):
+        if address[0] != "127.0.0.1":
+            raise ValueError("Studio must bind to 127.0.0.1")
+        self.studio = studio
+        self.web_root = Path(web_root or HERE / "web").resolve()
+        super().__init__(address, Handler)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "AIReadStudio/1"
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(30)
+
+    def log_message(self, format, *args):
+        # Avoid logging manuscript data, query strings, or authentication headers.
+        pass
+
+    def _json(self, payload, status=200):
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _origin(self):
+        if self.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
+            raise APIError(403, "Cross-site requests are forbidden")
+        origin = self.headers.get("Origin")
+        if origin:
+            parsed = urlsplit(origin)
+            if parsed.scheme not in ("http", "https") or parsed.netloc.lower() != self.headers.get("Host", "").lower():
+                raise APIError(403, "Origin does not match host")
+
+    def _body(self, limit):
+        if self.headers.get("Transfer-Encoding"):
+            raise APIError(400, "Chunked bodies are unsupported")
+        length = self.headers.get("Content-Length")
+        if length is None or not length.isdigit():
+            raise APIError(411, "Content-Length required")
+        length = int(length)
+        if length > limit:
+            raise APIError(413, "Request body too large")
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise APIError(400, "Incomplete body")
+        return body
+
+    def _payload(self):
+        if self.headers.get_content_type() != "application/json":
+            raise APIError(415, "Use application/json")
+        try:
+            return json.loads(self._body(STATE_LIMIT).decode("utf-8"),
+                              parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+        except (UnicodeError, ValueError, RecursionError):
+            raise APIError(400, "Invalid JSON")
+
+    def _query(self, raw_query, allowed):
+        values = parse_qs(raw_query, keep_blank_values=True, max_num_fields=16,
+                          encoding="utf-8", errors="strict")
+        if any(key not in allowed or len(value) != 1 for key, value in values.items()):
+            raise APIError(400, "Unknown or repeated query parameter")
+        result = {key: value[0] for key, value in values.items()}
+        if "q" in result:
+            text(result["q"], "query", 120)
+        if "roleId" in result:
+            text(result["roleId"], "role ID", 100)
+        return result
+
+    def do_GET(self):
+        self._dispatch()
+
+    def do_HEAD(self):
+        self._dispatch()
+
+    def do_PUT(self):
+        self._dispatch()
+
+    def do_POST(self):
+        self._dispatch()
+
+    def _dispatch(self):
+        try:
+            parsed = urlsplit(self.path)
+            if parsed.scheme or parsed.netloc:
+                raise APIError(400, "Use a relative request target")
+            path = unquote(parsed.path, errors="strict")
+            studio = self.server.studio
+            if self.command in ("POST", "PUT"):
+                self._origin()
+            if path == "/api/state" and self.command in ("GET", "HEAD"):
+                return self._json(studio.state())
+            if path == "/api/state" and self.command == "PUT":
+                return self._json(studio.put_state(self._payload()))
+            if path == "/api/library" and self.command in ("GET", "HEAD"):
+                return self._json(studio.library())
+            if path == "/api/v1/library/chapters" and self.command in ("GET", "HEAD"):
+                return self._json(studio.chapter_catalog(self._query(parsed.query,
+                                  {"audioStatus", "q", "offset", "limit"})))
+            chapter_route = re.fullmatch(r"/api/v1/library/chapters/([A-Za-z0-9][A-Za-z0-9_-]{0,99})", path)
+            if chapter_route and self.command in ("GET", "HEAD"):
+                return self._json(studio.chapter_detail(chapter_route[1], self._query(parsed.query,
+                                  {"roleId", "q", "offset", "limit"})))
+            if path == "/api/library/open" and self.command == "POST":
+                return self._json(studio.open_chapter(self._payload()))
+            if path == "/api/jobs" and self.command in ("GET", "HEAD"):
+                return self._json(studio.jobs())
+            if path == "/api/jobs" and self.command == "POST":
+                return self._json(studio.create_job(self._payload()), 202)
+            cue_route = re.fullmatch(r"/api/jobs/([0-9a-f]{32})/cues", path)
+            if cue_route and self.command in ("GET", "HEAD"):
+                return self._json(studio.cues(cue_route[1]))
+            if path == "/api/import" and self.command == "POST":
+                name = parse_qs(parsed.query).get("name", ["book.txt"])[0]
+                name = text(name, "filename", 250, False)
+                data = self._body(IMPORT_LIMIT)
+                if not data:
+                    raise APIError(400, "Empty book")
+                try:
+                    result = importlib.import_module("book_import").parse_book(data, name)
+                except (ValueError, UnicodeError) as error:
+                    raise APIError(400, str(error)[:500])
+                return self._json(result)
+            if self.command not in ("GET", "HEAD"):
+                raise APIError(405, "Method not allowed")
+            if path.startswith("/audio/"):
+                filename = path[len("/audio/"):]
+                if filename.startswith("voices/") and filename.endswith(".mp3"):
+                    with studio.lock:
+                        roles = studio.store["state"]["roles"] + studio.store.get("library", {}).get("roles", [])
+                        samples = [studio.voice_sample(role) for role in roles]
+                        sample = next((item for item in samples if item and item[0] == path), None)
+                        if sample is None:
+                            raise APIError(404, "Voice sample unavailable")
+                    target = sample[1]
+                elif filename == "demo.mp3":
+                    target = studio.data_dir / "media" / "demo.mp3"
+                elif filename.endswith(".mp3") and JOB_ID.fullmatch(filename[:-4]):
+                    with studio.lock:
+                        if not any(job["id"] == filename[:-4] and job["status"] == "done" for job in studio.store["jobs"]):
+                            raise APIError(404, "Audio unavailable")
+                    target = studio.data_dir / "jobs" / filename[:-4] / "audio.mp3"
+                else:
+                    raise APIError(404, "Audio unavailable")
+                return self._file(target, "audio/mpeg", studio.data_dir)
+            relative = "index.html" if path == "/" else path.lstrip("/")
+            if relative not in ("index.html", "style.css", "app.js") and not relative.startswith("assets/"):
+                raise APIError(404, "Not found")
+            target = self.server.web_root / relative
+            content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            return self._file(target, content_type, self.server.web_root)
+        except APIError as error:
+            self.close_connection = True
+            self._json({"error": str(error)}, error.status)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except (ValueError, UnicodeError):
+            self.close_connection = True
+            self._json({"error": "Invalid request"}, 400)
+        except Exception:
+            self.close_connection = True
+            self._json({"error": "Internal server error"}, 500)
+
+    def _file(self, target, content_type, boundary):
+        target, boundary = Path(target).resolve(), Path(boundary).resolve()
+        try:
+            target.relative_to(boundary)
+        except ValueError:
+            raise APIError(404, "Not found")
+        if not target.is_file():
+            raise APIError(404, "Not found")
+        # Open before headers so errors never produce a partial successful response.
+        with target.open("rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            start, end, status = 0, size - 1, 200
+            range_header = self.headers.get("Range")
+            if range_header:
+                match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+                if not match or not any(match.groups()) or size == 0:
+                    return self._range_error(size)
+                left, right = match.groups()
+                if left:
+                    start = int(left)
+                    end = min(int(right), size - 1) if right else size - 1
+                else:
+                    count = int(right)
+                    if count <= 0:
+                        return self._range_error(size)
+                    start, end = max(0, size - count), size - 1
+                if start > end or start >= size:
+                    return self._range_error(size)
+                status = 206
+            length = max(0, end - start + 1)
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if status == 206:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+            self.end_headers()
+            if self.command != "HEAD":
+                handle.seek(start)
+                remaining = length
+                while remaining:
+                    chunk = handle.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+
+    def _range_error(self, size):
+        self.send_response(416)
+        self.send_header("Content-Range", "bytes */%d" % size)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+def main():
+    data_dir = Path(os.environ.get("AIREAD_DATA", str(HERE / "data")))
+    model_root = Path(os.environ.get("AIREAD_ROOT", str(HERE.parent)))
+    port = int(os.environ.get("AIREAD_PORT", "18648"))
+    if not 1 <= port <= 65535:
+        raise ValueError("Invalid AIREAD_PORT")
+    with single_instance(data_dir):
+        studio = Studio(data_dir, model_root)
+        server = Server(("127.0.0.1", port), studio)
+        print("AIRead Studio listening on 127.0.0.1:%d" % port, flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+
+
+if __name__ == "__main__":
+    main()

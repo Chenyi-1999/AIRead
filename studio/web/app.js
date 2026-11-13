@@ -1,0 +1,1322 @@
+import {
+  parseScriptText
+} from './assets/script-parser.js';
+
+const $ = (s, root = document) => root.querySelector(s);
+const $$ = (s, root = document) => [...root.querySelectorAll(s)];
+const icons = {
+  script: 'M5 3h10l4 4v14H5z M14 3v5h5 M8 12h8 M8 16h6',
+  users: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M17 4a4 4 0 0 1 0 8 M22 21v-2a4 4 0 0 0-3-3.87',
+  history: 'M3 11a9 9 0 1 1 2 7 M3 4v7h7 M12 7v5l3 2',
+  upload: 'M12 16V3 M7 8l5-5 5 5 M4 15v6h16v-6',
+  check: 'M5 12l4 4L19 6',
+  refresh: 'M20 8a8 8 0 0 0-14-3L3 8 M3 3v5h5 M4 16a8 8 0 0 0 14 3l3-3 M21 21v-5h-5',
+  close: 'M6 6l12 12 M6 18L18 6',
+  book: 'M12 5C8 2 4 3 2 4v16c3-2 7-2 10 0 3-2 7-2 10 0V4c-2-1-6-2-10 1z M12 5v15',
+  play: 'M8 4l12 8-12 8z',
+  pause: 'M7 4h3v16H7z M14 4h3v16h-3z',
+  download: 'M12 3v12 M7 10l5 5 5-5 M4 16v5h16v-5',
+  plus: 'M12 5v14 M5 12h14',
+  search: 'M21 21l-5-5 M10 17a7 7 0 1 0 0-14 7 7 0 0 0 0 14',
+  info: 'M12 8h.01 M12 11v6 M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20',
+  wave: 'M3 10v4 M7 6v12 M12 2v20 M17 7v10 M21 10v4',
+  chevron: 'M6 9l6 6 6-6',
+  previous: 'M15 6l-6 6 6 6',
+  next: 'M9 6l6 6-6 6',
+  trash: 'M3 6h18 M9 6V3h6v3 M5 6l1 15h12l1-15 M10 10v7 M14 10v7',
+  direction: 'M4 7h16 M4 12h10 M4 17h6',
+  headphones: 'M3 14v-3a9 9 0 0 1 18 0v3 M3 13h4v8H3z M17 13h4v8h-4z',
+  clock: 'M12 8v5l3 2 M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20'
+};
+const icon = name => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[name] || icons.info}"/></svg>`;
+const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;'
+} [c]));
+const uid = prefix => `${prefix}-${crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36)+Math.random().toString(36).slice(2)}`;
+const palette = ['#8570ae', '#597d8c', '#b18a64', '#788b72', '#ad7290', '#687ead'];
+let state = {
+  rev: 0,
+  title: '未命名作品',
+  chapter: '当前章节',
+  model: 'q4',
+  roles: [],
+  lines: [],
+  preview: null,
+  models: [],
+  jobs: []
+};
+let loaded = false,
+  connected = false,
+  dirty = false,
+  editVersion = 0,
+  saving = null,
+  operation = false,
+  selectedRole = '',
+  currentView = 'script';
+let library = null,
+  catalogStatus = 'all',
+  dialogueRole = '',
+  libraryRequest = 0,
+  audioRequest = 0,
+  serverRevision = null,
+  chapterOptionsMarkup = '',
+  libraryStatsMarkup = '',
+  catalogMarkup = '',
+  switchingChapter = false,
+  stateEpoch = 0;
+let jobs = [],
+  selectedLine = '',
+  noticeAction = null,
+  previewSource = '',
+  activeAudioKind = '',
+  activeAudioClip = null,
+  chapterCues = new Map(),
+  cueRequests = new Map(),
+  lineAudio = new Map(),
+  jobTargets = new Map(),
+  pollTimer, toastTimer, importData = null,
+  importLoading = false;
+const audio = $('#audio-player');
+
+function hydrateIcons(root = document) {
+  $$('[data-icon]', root).forEach(el => {
+    el.innerHTML = icon(el.dataset.icon);
+  });
+}
+hydrateIcons();
+
+function toast(message) {
+  $('#toast').textContent = message;
+  $('#toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $('#toast').hidden = true, 4200);
+}
+
+function notice(message, actionLabel = '', action = null, error = false) {
+  $('#notice-text').textContent = message;
+  $('#notice').hidden = false;
+  $('#notice').classList.toggle('error', error);
+  $('#notice-action').hidden = !actionLabel;
+  $('#notice-action').textContent = actionLabel;
+  noticeAction = action;
+}
+$('#notice-close').onclick = () => $('#notice').hidden = true;
+$('#notice-action').onclick = () => noticeAction?.();
+async function ask(title, message, yes = '确认') {
+  const dialog = $('#confirm-dialog');
+  $('#confirm-title').textContent = title;
+  $('#confirm-message').textContent = message;
+  $('#confirm-yes').textContent = yes;
+  return new Promise(resolve => {
+    const finish = result => {
+      dialog.close();
+      resolve(result);
+    };
+    $('#confirm-yes').onclick = () => finish(true);
+    $('#confirm-no').onclick = () => finish(false);
+    dialog.oncancel = event => {
+      event.preventDefault();
+      finish(false);
+    };
+    dialog.showModal();
+  });
+}
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    credentials: 'same-origin',
+    signal: AbortSignal.timeout(30000),
+    ...options,
+    headers: {
+      ...(options.body && typeof options.body === 'string' ? {
+        'Content-Type': 'application/json'
+      } : {}),
+      ...options.headers
+    }
+  });
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    throw new Error(`服务返回了无法识别的响应（${response.status}）`);
+  }
+  if (!response.ok) {
+    const error = new Error(data.error?.message || (typeof data.error === 'string' ? data.error : data.message) || `请求失败（${response.status}）`);
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+
+function connection(ok) {
+  connected = ok;
+  $('#connection-dot').className = `connection-dot ${ok?'online':'offline'}`;
+  $('#connection-label').textContent = ok ? '工作室已连接' : '服务尚未连接';
+  updateStatus();
+}
+
+function updateStatus() {
+  $('#save-status').textContent = switchingChapter ? '正在打开章节…' : saving ? '正在保存…' : dirty ? '有未保存修改' : loaded ? '已保存' : '尚未连接';
+  $('#save-status').classList.toggle('dirty', dirty);
+  $('#save-button').disabled = !dirty || !!saving || !connected || switchingChapter;
+  $('#import-open').disabled = switchingChapter;
+  $('#workspace').inert = switchingChapter;
+  $('#generate-chapter').disabled = !connected || operation || switchingChapter || !state.lines.length;
+  $('#save-button').innerHTML = icon(saving ? 'refresh' : 'check') + (saving ? '保存中' : '保存');
+  updateChapterControls();
+}
+
+function draftPayload() {
+  return {
+    rev: state.rev,
+    ...(state.chapterId ? {chapterId: state.chapterId} : {}),
+    title: state.title,
+    chapter: state.chapter,
+    model: state.model,
+    roles: state.roles,
+    lines: state.lines
+  };
+}
+
+function persistDraft() {
+  try {
+    localStorage.setItem(draftStorageKey(), JSON.stringify({
+      ...draftPayload(),
+      savedAt: Date.now()
+    }));
+  } catch {
+    /* The visible dirty indicator remains authoritative when storage is unavailable. */
+  }
+}
+
+function change() {
+  dirty = true;
+  editVersion++;
+  persistDraft();
+  updateStatus();
+  updateCounts();
+  renderPreview();
+}
+
+function removeDraft() {
+  try {
+    localStorage.removeItem(draftStorageKey());
+  } catch {}
+}
+function draftStorageKey() {
+  return state.chapterId ? `shengjian-draft:${state.libraryId || library?.id || 'library'}:${state.chapterId}` : 'shengjian-draft';
+}
+
+async function restoreDraft() {
+  let draft;
+  try { draft = JSON.parse(localStorage.getItem(draftStorageKey())); } catch {}
+  if (!draft?.lines || !draft?.roles || (draft.chapterId || null) !== (state.chapterId || null)) return;
+  const content = value => JSON.stringify({title: value.title, chapter: value.chapter, model: value.model, roles: value.roles, lines: value.lines});
+  if (content(draft) === content(state)) { removeDraft(); return; }
+  if (await ask('恢复未保存的编辑？', `找到本章 ${new Date(draft.savedAt).toLocaleString('zh-CN')} 的本机未保存内容。${draft.rev !== state.rev ? '服务器版本已变化；恢复后需核对内容再保存。' : '恢复后可继续编辑并保存。'}`, '恢复编辑')) {
+    const serverRev = state.rev;
+    state = {...state, ...draft, rev: serverRev};
+    selectedRole = state.roles[0]?.id || '';
+    change();
+    renderAll();
+  } else removeDraft();
+}
+
+async function loadState(force = false) {
+  if (switchingChapter) return;
+  const replacingDraft = dirty;
+  if (replacingDraft && !force && !await ask('载入服务器版本？', '当前未保存的编辑会被服务器版本替换。建议先复制需要保留的文字。', '载入并替换')) return;
+  const requestedVersion = editVersion;
+  const requestedEpoch = stateEpoch;
+  try {
+    const next = await api('/api/state');
+    if (requestedEpoch !== stateEpoch || switchingChapter) return;
+    if (requestedVersion !== editVersion) {
+      connection(true);
+      notice('连接期间产生了新编辑，当前内容已保留。请再次载入服务器版本，或继续保存当前编辑。');
+      return;
+    }
+    state = next;
+    serverRevision = next.rev;
+    stateEpoch++;
+    state.roles ||= [];
+    state.lines ||= [];
+    state.models ||= [];
+    jobs = next.jobs || [];
+    loaded = true;
+    dirty = false;
+    connection(true);
+    selectedRole = state.roles[0]?.id || '';
+    $('#notice').hidden = true;
+    renderAll();
+    loadChapterCues();
+    await loadLibrary();
+    if (!force && !replacingDraft && requestedVersion === editVersion) {
+      await restoreDraft();
+    } else if (!dirty) removeDraft();
+    schedulePoll();
+  } catch (error) {
+    connection(false);
+    notice(`无法连接工作室：${error.message}。${loaded?'当前编辑内容仍保留。':'可以重试连接，或先导入文本整理剧本。'}`, '重新连接', () => loadState(), true);
+    if (!loaded) renderAll();
+  }
+}
+async function save() {
+  if (saving) return saving;
+  if (!dirty) return true;
+  if (!connected) {
+    notice('工作室尚未连接，编辑保存在当前浏览器。连接后再保存。', '重新连接', () => loadState());
+    return false;
+  }
+  const version = editVersion,
+    payload = structuredClone(draftPayload());
+  // Responses started before this write cannot describe the saved manuscript.
+  libraryRequest++;
+  audioRequest++;
+  saving = (async () => {
+    try {
+      const next = await api('/api/state', {
+        method: 'PUT',
+        body: JSON.stringify(payload)
+      });
+      state.rev = next.rev;
+      serverRevision = next.rev;
+      if ('preview' in next) state.preview = next.preview;
+      state.models = next.models || state.models;
+      if (editVersion === version) {
+        dirty = false;
+        removeDraft();
+      } else persistDraft();
+      connection(true);
+      renderPreview();
+      updateLineAudio();
+      loadChapterCues();
+      await loadLibrary();
+      return !dirty;
+    } catch (error) {
+      if (error.status === 409) {
+        notice('保存冲突：工作室已有新版本。当前编辑已保留，请载入服务器版本后重新核对。', '载入服务器版本', () => loadState(), true);
+      } else notice(`保存失败：${error.message}。当前编辑仍保留。`, '重试保存', () => save(), true);
+      return false;
+    } finally {
+      saving = null;
+      updateStatus();
+    }
+  })();
+  updateStatus();
+  return saving;
+}
+$('#save-button').onclick = () => save();
+$('#reconnect').onclick = () => loadState();
+window.addEventListener('beforeunload', event => {
+  if (dirty) {
+    persistDraft();
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
+document.addEventListener('keydown', event => {
+  if ((event.ctrlKey || event.metaKey) && event.key === 's') {
+    event.preventDefault();
+    save();
+  }
+});
+
+function updateCounts() {
+  $('#nav-line-count').textContent = state.lines.length;
+  $('#nav-role-count').textContent = state.roles.length;
+  $('#nav-job-count').textContent = jobs.length;
+  $('#script-count').textContent = `${state.lines.length} 句`;
+  $('#role-count').textContent = state.roles.length;
+  $('#character-count').textContent = `${state.lines.reduce((sum,line)=>sum+line.text.replace(/\s/g,'').length,0).toLocaleString('zh-CN')} 字`;
+  const assignedDirections = state.lines.filter(line => line.direction?.trim()).length;
+  $('#script-summary').textContent = `${state.roles.length} 位角色 · ${assignedDirections}/${state.lines.length} 句已设演绎`;
+  $('#generate-summary').textContent = `${state.lines.length} 句剧本 · ${state.roles.length} 位角色 · 生成后自动合并`;
+  if (dialogueRole || $('#script-search').value.trim()) {
+    const roleName = state.roles.find(role => role.id === dialogueRole)?.name;
+    $('#script-summary').textContent = `${roleName ? `「${roleName}」· ` : ''}显示 ${$$('.script-line').length} 句 / 全章 ${state.lines.length} 句`;
+  }
+  $('#clear-script-filters').hidden = !dialogueRole && !$('#script-search').value;
+}
+
+function renderAll() {
+  $('#sidebar-title').textContent = state.title;
+  $('#sidebar-chapter').textContent = state.chapter;
+  $('#heading-chapter').textContent = state.chapter.match(/第[^\s·　]+章/)?.[0] || '当前章节';
+  $('#record-track').textContent = `${state.chapter.match(/第([^\s·　]+)章/)?.[1] || 'CHAPTER'} / SIDE A`;
+  renderLines();
+  renderRoles();
+  renderRoleCards();
+  renderModels();
+  renderPreview();
+  renderJobs();
+  updateCounts();
+  updateStatus();
+  renderLibrary();
+}
+
+async function loadLibrary() {
+  const epoch = stateEpoch;
+  const request = ++libraryRequest;
+  try {
+    const result = await api('/api/library');
+    if (epoch !== stateEpoch || request !== libraryRequest) return;
+    const next = result?.chapters?.length ? result : null;
+    if (JSON.stringify(next) === JSON.stringify(library)) return;
+    library = next;
+  } catch (error) {
+    // Older studios remain fully usable with their single chapter.
+    if (epoch !== stateEpoch || request !== libraryRequest) return;
+    if (error.status === 404) library = null;
+    if (error.status !== 404) toast(`目录暂时无法读取：${error.message}。当前章节仍可编辑。`);
+  }
+  renderLibrary();
+}
+
+function activeChapterId() {
+  return state.chapterId || library?.activeChapterId || '';
+}
+
+function updateChapterControls() {
+  if (!library) return;
+  const index = library.chapters.findIndex(chapter => chapter.id === activeChapterId());
+  const unavailable = switchingChapter || operation || !connected;
+  $('#chapter-previous').disabled = unavailable || index <= 0;
+  $('#chapter-next').disabled = unavailable || index < 0 || index >= library.chapters.length - 1;
+  $('#chapter-select').disabled = unavailable;
+  $('#catalog-open').disabled = unavailable;
+  $('#chapter-navigation-status').textContent = switchingChapter ? '正在保存并打开章节…' : '切换前自动保存当前编辑';
+}
+
+function renderLibrary() {
+  $('#chapter-navigation').hidden = !library;
+  if (!library) return;
+  const active = activeChapterId();
+  const index = library.chapters.findIndex(chapter => chapter.id === active);
+  $('#library-title').textContent = library.title;
+  $('#chapter-position').textContent = index < 0 ? `共 ${library.chapters.length} 章` : `${index + 1} / ${library.chapters.length}`;
+  const options = (index < 0 ? '<option value="">当前编辑章节</option>' : '') + library.chapters.map(chapter => `<option value="${escapeHTML(chapter.id)}" ${chapter.id === active ? 'selected' : ''}>${escapeHTML(chapter.name)}</option>`).join('');
+  if (options !== chapterOptionsMarkup) {
+    $('#chapter-select').innerHTML = options;
+    chapterOptionsMarkup = options;
+  }
+  const selectedChapter = index < 0 ? '' : active;
+  if ($('#chapter-select').value !== selectedChapter) $('#chapter-select').value = selectedChapter;
+  const generated = library.chapters.filter(chapter => chapterAudioStatus(chapter) === 'generated').length;
+  const counts = {all: library.chapters.length, generated, ungenerated: library.chapters.length - generated};
+  const stats = Object.entries({all: '全部章节', generated: '已生成配音', ungenerated: '尚未生成'}).map(([status, label]) => `<button class="library-stat ${status}" data-open-status="${status}"><span>${label}</span><strong>${counts[status]}<small>章</small></strong>${icon(status === 'generated' ? 'headphones' : status === 'ungenerated' ? 'clock' : 'book')}</button>`).join('');
+  if (stats !== libraryStatsMarkup) {
+    const focusedStatus = document.activeElement?.dataset.openStatus;
+    $('#library-progress').innerHTML = stats;
+    libraryStatsMarkup = stats;
+    if (focusedStatus) $(`[data-open-status="${CSS.escape(focusedStatus)}"]`)?.focus({preventScroll: true});
+  }
+  if ($('#catalog-dialog').open) renderCatalog();
+  updateChapterControls();
+}
+
+function chapterAudioStatus(chapter) {
+  return chapter.audioStatus || (chapter.preview?.url ? 'generated' : 'ungenerated');
+}
+
+function renderCatalog() {
+  if (!library) return;
+  const query = $('#chapter-search').value.trim().toLowerCase();
+  const numberQuery = /^\d+$/.test(query) ? Number(query) : null;
+  const chapterNumber = chapter => {
+    const suffix = chapter.id.match(/[-_](\d+)$/);
+    return chapter.chapterNumber ?? (suffix ? Number(suffix[1]) : null);
+  };
+  const hasChapterNumber = numberQuery !== null && library.chapters.some(chapter => chapterNumber(chapter) === numberQuery);
+  const chapters = library.chapters.map((chapter, index) => ({chapter, index})).filter(({chapter, index}) => {
+    const matchesQuery = numberQuery === null ? chapter.name.toLowerCase().includes(query) : hasChapterNumber ? chapterNumber(chapter) === numberQuery : index + 1 === numberQuery;
+    return (catalogStatus === 'all' || chapterAudioStatus(chapter) === catalogStatus) && matchesQuery;
+  });
+  $('#catalog-title').textContent = library.title;
+  $('#catalog-count').textContent = `显示 ${chapters.length} 章 · 全书 ${library.chapters.length} 章`;
+  $$('[data-audio-status]').forEach(button => button.setAttribute('aria-pressed', button.dataset.audioStatus === catalogStatus));
+  const markup = chapters.length ? chapters.map(({chapter, index}) => `<button class="catalog-chapter ${chapter.id === activeChapterId() ? 'active' : ''}" data-chapter-id="${escapeHTML(chapter.id)}" ${chapter.id === activeChapterId() ? 'aria-current="true"' : ''}><span class="catalog-number">${String(chapterNumber(chapter) ?? index + 1).padStart(2, '0')}</span><span class="catalog-chapter-name">${escapeHTML(chapter.name)}<small>${chapter.id === activeChapterId() ? '当前章节 · ' : ''}${chapter.lineCount != null ? `${Number(chapter.lineCount)} 句剧本` : chapter.charCount != null ? `${Number(chapter.charCount).toLocaleString('zh-CN')} 字` : '打开后编辑逐句演绎'}</small></span><span class="catalog-chapter-state ${chapterAudioStatus(chapter)}">${chapterAudioStatus(chapter) === 'generated' ? (chapter.preview?.stale === true ? '有历史音频' : chapter.preview?.stale === null ? '版本待核对' : '已生成') : '未生成'} ${icon('next')}</span></button>`).join('') : '<div class="empty-state">没有符合条件的章节。可切换配音状态或修改搜索内容。</div>';
+  if (markup !== catalogMarkup) {
+    const list = $('#catalog-list');
+    const focusedChapter = document.activeElement?.closest('[data-chapter-id]')?.dataset.chapterId;
+    const scroll = list.scrollTop;
+    list.innerHTML = markup;
+    catalogMarkup = markup;
+    if (focusedChapter) {
+      const target = $(`[data-chapter-id="${CSS.escape(focusedChapter)}"]`, list) || $('[data-chapter-id]', list) || $('#chapter-search');
+      target.focus({preventScroll: true});
+    }
+    list.scrollTop = scroll;
+  }
+}
+
+async function openChapter(chapterId) {
+  if (!chapterId || !library || chapterId === activeChapterId()) return;
+  if (operation || switchingChapter) return;
+  if (!library.chapters.some(chapter => chapter.id === chapterId)) return;
+  switchingChapter = true;
+  $('#catalog-dialog').close();
+  updateStatus();
+  try {
+    // Freeze editing through save + open: the revision must describe exactly the draft being left.
+    if (!await save()) return;
+    const next = await api('/api/library/open', {method: 'POST', body: JSON.stringify({chapterId, rev: state.rev})});
+    stateEpoch++;
+    audio.pause();
+    audio.removeAttribute('src');
+    activeAudioKind = '';
+    activeAudioClip = null;
+    previewSource = '';
+    state = next;
+    serverRevision = next.rev;
+    state.roles ||= [];
+    state.lines ||= [];
+    state.models ||= [];
+    jobs = next.jobs || [];
+    library.activeChapterId = chapterId;
+    selectedLine = '';
+    selectedRole = state.roles[0]?.id || '';
+    dialogueRole = '';
+    $('#script-search').value = '';
+    dirty = false;
+    loaded = true;
+    $('#notice').hidden = true;
+    renderAll();
+    loadChapterCues();
+    setView('script');
+    await restoreDraft();
+    schedulePoll();
+    toast(`已打开「${state.chapter}」`);
+  } catch (error) {
+    notice(error.status === 409 ? '切换冲突：服务器章节已有新版本。当前章节和编辑已保留，请重新载入后核对。' : `无法打开章节：${error.message}。当前章节和编辑已保留。`, error.status === 409 ? '载入服务器版本' : '', error.status === 409 ? () => loadState() : null, true);
+  } finally {
+    switchingChapter = false;
+    renderLibrary();
+    updateStatus();
+    $('#chapter-select').focus({preventScroll: true});
+  }
+}
+
+$('#chapter-select').onchange = event => openChapter(event.target.value);
+$('#chapter-previous').onclick = () => openChapter(library?.chapters[library.chapters.findIndex(chapter => chapter.id === activeChapterId()) - 1]?.id);
+$('#chapter-next').onclick = () => openChapter(library?.chapters[library.chapters.findIndex(chapter => chapter.id === activeChapterId()) + 1]?.id);
+function openCatalog(status = 'all') {
+  if (!library || switchingChapter || operation || !connected) return;
+  catalogStatus = status;
+  $('#chapter-search').value = '';
+  renderCatalog();
+  $('#catalog-dialog').showModal();
+  $('#chapter-search').focus();
+  loadLibrary();
+}
+$('#catalog-open').onclick = () => openCatalog();
+$('#library-progress').onclick = event => {
+  const button = event.target.closest('[data-open-status]');
+  if (button) openCatalog(button.dataset.openStatus);
+};
+$('#catalog-filters').onclick = event => {
+  const button = event.target.closest('[data-audio-status]');
+  if (!button) return;
+  catalogStatus = button.dataset.audioStatus;
+  renderCatalog();
+};
+$('#chapter-search').oninput = renderCatalog;
+$('#catalog-list').onclick = event => {
+  const button = event.target.closest('[data-chapter-id]');
+  if (!button) return;
+  if (button.dataset.chapterId === activeChapterId()) $('#catalog-dialog').close();
+  else openChapter(button.dataset.chapterId);
+};
+
+function setView(view) {
+  currentView = view;
+  ['script', 'roles', 'jobs'].forEach(name => {
+    $(`#${name}-view`).hidden = name !== view;
+    const nav = $(`[data-view="${name}"]`);
+    nav.classList.toggle('active', name === view);
+    if (name === view) nav.setAttribute('aria-current', 'page');
+    else nav.removeAttribute('aria-current');
+  });
+  const titles = {
+    script: '章节剧本',
+    roles: '角色声线',
+    jobs: '生成记录'
+  };
+  $('#page-title').textContent = titles[view];
+  $('#view-label').textContent = titles[view];
+  $('#page-subtitle').textContent = {
+    script: '编辑台词、分配说话人，逐句生成与回听。',
+    roles: '管理人物音色、人设与后期混音参数。',
+    jobs: '查看生成进度，回听与下载音频。'
+  } [view];
+  if (view === 'roles') renderRoleCards();
+  if (view === 'jobs') refreshJobs();
+}
+$$('[data-view]').forEach(button => button.onclick = () => setView(button.dataset.view));
+
+function roleColor(role) {
+  return /^#[0-9a-f]{6}$/i.test(role?.color) ? role.color : palette[Math.max(0, state.roles.findIndex(r => r.id === role?.id)) % palette.length];
+}
+
+function roleOptions(id) {
+  return state.roles.map(role => `<option value="${escapeHTML(role.id)}" ${role.id===id?'selected':''}>${escapeHTML(role.name)}</option>`).join('');
+}
+
+function lineJob(id) {
+  return lineAudio.get(id);
+}
+
+function chapterPlayback() {
+  const preview = state.preview;
+  if (!validMedia(preview?.url)) return null;
+  const job = jobs.find(job => job.kind === 'chapter' && jobDone(job) && (job.chapterId || null) === (state.chapterId || null) && (preview.jobId ? job.id === preview.jobId : job.url === preview.url));
+  if (job) return {...job, url: preview.url};
+  return preview.jobId ? {id: preview.jobId, kind: 'chapter', status: 'done', chapterId: state.chapterId, url: preview.url} : null;
+}
+
+function refreshLineAudio() {
+  lineAudio = new Map();
+  const chapter = chapterPlayback();
+  const complete = jobs.filter(job => job.kind === 'line' && (job.chapterId || null) === (state.chapterId || null) && job.url && jobDone(job));
+  if (chapter) complete.push(chapter);
+  complete.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  for (const job of complete) {
+    const lineId = job.lineId || jobTargets.get(job.id);
+    if (lineId && !lineAudio.has(lineId)) lineAudio.set(lineId, job);
+    const mapping = chapterCues.get(job.id);
+    if (mapping) for (const [id, clip] of mapping.clips) {
+      if (!lineAudio.has(id)) lineAudio.set(id, {...job, url: mapping.url, clip});
+    }
+  }
+}
+
+async function loadChapterCues() {
+  const epoch = stateEpoch;
+  const job = chapterPlayback();
+  if (!job || chapterCues.has(job.id)) return;
+  if (!cueRequests.has(job.id)) {
+    cueRequests.set(job.id, (async () => {
+      try {
+        const result = await api(`/api/jobs/${encodeURIComponent(job.id)}/cues`);
+        const url = validMedia(result.url || job.url);
+        if (!url || url !== validMedia(job.url) || (result.jobId && result.jobId !== job.id) || (result.chapterId || null) !== (job.chapterId || null)) return null;
+        const clips = new Map();
+        for (const cue of result.cues || []) {
+          if (!cue.lineId || !Number.isFinite(cue.start) || !Number.isFinite(cue.end) || cue.start < 0 || cue.end <= cue.start) continue;
+          const previous = clips.get(cue.lineId);
+          clips.set(cue.lineId, {start: Math.min(previous?.start ?? cue.start, cue.start), end: Math.max(previous?.end ?? cue.end, cue.end)});
+        }
+        return {url, clips};
+      } catch { return null; } // Older completed renders may have no timing manifest.
+    })());
+  }
+  const mapping = await cueRequests.get(job.id);
+  if (mapping) chapterCues.set(job.id, mapping);
+  cueRequests.delete(job.id);
+  if (epoch === stateEpoch && !switchingChapter) updateLineAudio();
+}
+
+function updateLineAudio() {
+  refreshLineAudio();
+  // Polling may add playback controls, but must never replace a focused editor or its selection.
+  $$('[data-line]').forEach(row => {
+    if (!lineJob(row.dataset.line)) {
+      $('.line-listen', row)?.remove();
+      $('.line-audio-status', row)?.remove();
+      return;
+    }
+    if ($('.line-listen', row)) return;
+    const button = document.createElement('button');
+    button.className = 'icon-button line-listen';
+    button.dataset.action = 'listen';
+    button.setAttribute('aria-label', `试听第${Number($('.line-number', row).textContent)}句上次生成音频`);
+    button.title = '试听上次音频';
+    button.innerHTML = icon('headphones');
+    $('.line-tools', row).prepend(button);
+    const status = document.createElement('span');
+    status.className = 'line-audio-status';
+    status.textContent = '有上次音频';
+    $('.line-bottom', row).append(status);
+  });
+}
+
+function renderLines() {
+  refreshLineAudio();
+  renderDialogueFilter();
+  const query = $('#script-search').value.trim().toLowerCase();
+  const roleById = new Map(state.roles.map(role => [role.id, role]));
+  const lines = state.lines.map((line, index) => ({
+    line,
+    index
+  })).filter(({
+    line, index
+  }) => (!dialogueRole || line.role === dialogueRole) && (!query || line.text.toLowerCase().includes(query) || (line.direction || '').toLowerCase().includes(query) || (roleById.get(line.role)?.name || '').toLowerCase().includes(query) || String(index + 1) === query));
+  $('#script-lines').innerHTML = lines.length ? lines.map(({
+    line,
+    index
+  }) => {
+    const role = roleById.get(line.role),
+      job = lineJob(line.id);
+    return `<article class="script-line ${selectedLine===line.id?'selected':''}" data-line="${escapeHTML(line.id)}"><div class="line-head"><span class="line-number">${String(index+1).padStart(2,'0')}</span><label class="speaker-picker" style="--role-color:${roleColor(role)}"><select data-field="role" aria-label="第${index+1}句说话人">${roleOptions(line.role)}</select>${icon('chevron')}</label><div class="line-tools">${job?`<button class="icon-button line-listen" data-action="listen" aria-label="试听第${index+1}句上次生成音频" title="试听上次音频">${icon('headphones')}</button>`:''}<button class="icon-button line-generate" data-action="generate" aria-label="生成第${index+1}句" title="生成本句">${icon('wave')}<span>生成</span></button><button class="icon-button" data-action="delete" aria-label="删除第${index+1}句" title="删除本句">${icon('trash')}</button></div></div><textarea class="line-text" data-field="text" aria-label="第${index+1}句台词" rows="1" spellcheck="false">${escapeHTML(line.text)}</textarea><div class="line-bottom">${icon('direction')}<textarea class="direction-input" data-field="direction" maxlength="300" rows="1" aria-label="第${index+1}句演绎指令" placeholder="演绎指令，如：压低声音，带着疑问">${escapeHTML(line.direction)}</textarea>${job?'<span class="line-audio-status">有上次音频</span>':''}</div></article>`;
+  }).join('') : `<div class="empty-state">${icon('script')}<p>${query || dialogueRole ? '当前筛选下没有台词。可更换说话人、修改搜索或显示全章。' : '还没有剧本。导入文本，或添加第一句。'}</p></div>`;
+  resizeAllLines();
+  updateCounts();
+}
+
+function renderDialogueFilter() {
+  if (dialogueRole && !state.roles.some(role => role.id === dialogueRole)) dialogueRole = '';
+  const counts = new Map();
+  state.lines.forEach(line => counts.set(line.role, (counts.get(line.role) || 0) + 1));
+  $('#dialogue-role').innerHTML = `<option value="">全部说话人 · ${state.lines.length} 句</option>` + state.roles.map(role => `<option value="${escapeHTML(role.id)}">${escapeHTML(role.name)} · ${counts.get(role.id) || 0} 句</option>`).join('');
+  $('#dialogue-role').value = dialogueRole;
+}
+
+$('#dialogue-role').onchange = event => {
+  dialogueRole = event.target.value;
+  if (dialogueRole) {
+    selectedRole = dialogueRole;
+    renderRoles();
+  }
+  renderLines();
+};
+$('#clear-script-filters').onclick = () => {
+  dialogueRole = '';
+  $('#script-search').value = '';
+  renderLines();
+};
+
+function resizeAllLines() {
+  const fields = $$('.line-text, .direction-input');
+  fields.forEach(field => field.style.height = 'auto');
+  const heights = fields.map(field => Math.max(29, field.scrollHeight));
+  fields.forEach((field, index) => field.style.height = `${heights[index]}px`);
+}
+
+function resizeText(textarea) {
+  textarea.style.height = 'auto';
+  textarea.style.height = `${Math.max(29,textarea.scrollHeight)}px`;
+}
+let searchTimer;
+$('#script-search').oninput = () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(renderLines, 100);
+};
+$('#script-lines').addEventListener('focusin', event => {
+  const row = event.target.closest('[data-line]');
+  if (row) {
+    selectedLine = row.dataset.line;
+    $$('.script-line').forEach(el => el.classList.toggle('selected', el === row));
+  }
+});
+$('#script-lines').addEventListener('input', event => {
+  const row = event.target.closest('[data-line]'),
+    field = event.target.dataset.field;
+  if (!row || !field) return;
+  const line = state.lines.find(l => l.id === row.dataset.line);
+  line[field] = event.target.value;
+  if (field === 'text' || field === 'direction') resizeText(event.target);
+  change();
+  if (field === 'role') {
+    selectedRole = line.role;
+    renderRoles();
+    const color = roleColor(state.roles.find(r => r.id === line.role));
+    $('.speaker-picker', row).style.setProperty('--role-color', color);
+    renderDialogueFilter();
+    if (dialogueRole) {
+      renderLines();
+      $('#dialogue-role').focus({preventScroll: true});
+    }
+  }
+});
+$('#script-lines').addEventListener('click', async event => {
+  const button = event.target.closest('[data-action]'),
+    row = event.target.closest('[data-line]');
+  if (!button || !row) return;
+  const id = row.dataset.line;
+  if (button.dataset.action === 'delete') {
+    if (!await ask('删除这句剧本？', '该句会从当前剧本移除，已生成的记录仍会保留。', '删除这句')) return;
+    state.lines = state.lines.filter(line => line.id !== id);
+    change();
+    renderLines();
+  }
+  if (button.dataset.action === 'generate') generate('line', id, button);
+  if (button.dataset.action === 'listen') {
+    const job = lineJob(id);
+    if (job) playAudio(job.url, 'line', job.clip);
+  }
+});
+
+function addLine() {
+  if (!state.roles.length) addRole(false);
+  const id = uid('line');
+  state.lines.push({
+    id,
+    role: dialogueRole || selectedRole || state.roles[0].id,
+    text: '',
+    direction: ''
+  });
+  change();
+  $('#script-search').value = '';
+  renderLines();
+  const row = $(`[data-line="${CSS.escape(id)}"]`);
+  $('.line-text', row).focus();
+  row.scrollIntoView({
+    block: 'center',
+    behavior: 'smooth'
+  });
+}
+$('#add-line').onclick = addLine;
+
+function selectedRoleData() {
+  return state.roles.find(role => role.id === selectedRole) || state.roles[0];
+}
+
+function renderRoles() {
+  if (!state.roles.some(role => role.id === selectedRole)) selectedRole = state.roles[0]?.id || '';
+  $('#role-tabs').innerHTML = state.roles.map(role => `<button class="role-tab ${role.id===selectedRole?'active':''}" data-role="${escapeHTML(role.id)}" aria-pressed="${role.id===selectedRole}">${escapeHTML(role.name)}</button>`).join('');
+  const role = selectedRoleData();
+  if (!role) {
+    $('#role-editor').innerHTML = '<div class="empty-state compact">添加旁白或人物，开始设置声线。</div>';
+    return;
+  }
+  $('#role-editor').innerHTML = `<div class="role-form"><div class="role-intro"><div class="role-avatar" style="color:${roleColor(role)}">${escapeHTML(role.name.slice(0,1))}</div><div><strong>${escapeHTML(role.name)}</strong><span>${state.lines.filter(line=>line.role===role.id).length} 句台词 · 独立声线</span></div></div><div class="two-fields"><label class="field">角色名称<input data-role-field="name" value="${escapeHTML(role.name)}" maxlength="40"></label><label class="field">性别<select data-role-field="gender">${['男','女','中性'].map(gender=>`<option ${gender===role.gender?'selected':''}>${gender}</option>`).join('')}</select></label></div><label class="field">音色特征<input data-role-field="voice" maxlength="300" value="${escapeHTML(role.voice)}" placeholder="如：成年男中音，沉稳、温暖"></label><label class="field">角色人设<textarea data-role-field="traits" maxlength="300" rows="2" placeholder="描述年龄、性格和常态情绪">${escapeHTML(role.traits)}</textarea></label><div class="form-section-title">声线与演绎</div><label class="field">固定随机种子<input type="number" data-role-field="seed" min="0" max="2147483647" step="1" value="${Number(role.seed)||0}"></label><p class="help-text">音色和人设用于制作角色参考音，固定随机种子可提高同角色的一致性。</p><div class="form-section-title">后期混音</div>${rangeField('speed','语速',role.speed??1,.65,1.6,.01,'×','0.65×','1.60×')}${rangeField('gain','音量',role.gain??0,-18,12,.1,' dB','−18 dB','+12 dB')}${rangeField('pause','句尾停顿',role.pause??250,0,2500,5,' ms','0 ms','2500 ms')}<div class="role-help">${icon('info')}<span>混音在合成后处理，不改变人物演绎。语速与停顿会影响成品时长。</span></div><button class="role-remove" id="remove-role">删除角色</button></div>`;
+  $('#remove-role').onclick = () => removeRole(role.id);
+  const dialogueButton = document.createElement('button');
+  dialogueButton.className = 'button role-dialogue';
+  dialogueButton.innerHTML = `${icon('script')}查看此人物台词`;
+  dialogueButton.onclick = () => showRoleDialogue(role.id);
+  $('.role-intro', $('#role-editor')).after(dialogueButton);
+  const sample = validMedia(state.roleSamples?.[role.id]);
+  if (sample) {
+    const button = document.createElement('button');
+    button.className = 'button role-sample';
+    button.id = 'role-sample';
+    button.innerHTML = `${icon('headphones')}试听原始声线`;
+    button.setAttribute('aria-label', `试听${role.name}的角色样音`);
+    button.onclick = () => playAudio(sample, 'sample');
+    $('.role-intro', $('#role-editor')).after(button);
+  }
+}
+
+function rangeField(key, label, value, min, max, step, unit, start, end) {
+  const shown = key === 'speed' ? Number(value).toFixed(2) : `${key==='gain'&&value>0?'+':''}${value}`;
+  return `<div class="range-field"><label for="role-${key}">${label}<output id="output-${key}">${shown}${unit}</output></label><input id="role-${key}" data-role-field="${key}" type="range" min="${min}" max="${max}" step="${step}" value="${value}"><div class="range-scale"><span>${start}</span><span>${end}</span></div></div>`;
+}
+$('#role-tabs').onclick = event => {
+  const button = event.target.closest('[data-role]');
+  if (button) {
+    selectedRole = button.dataset.role;
+    renderRoles();
+  }
+};
+$('#role-editor').addEventListener('input', event => {
+  const key = event.target.dataset.roleField,
+    role = selectedRoleData();
+  if (!key || !role) return;
+  let value = event.target.value;
+  if (['seed', 'speed', 'gain', 'pause'].includes(key)) {
+    value = Number(value);
+    if (!Number.isFinite(value)) return;
+    const min = Number(event.target.min),
+      max = Number(event.target.max);
+    value = Math.min(max, Math.max(min, value));
+    if (key === 'seed') value = Math.floor(value);
+  }
+  role[key] = value;
+  change();
+  if (['speed', 'gain', 'pause'].includes(key)) {
+    const unit = {
+      speed: '×',
+      gain: ' dB',
+      pause: ' ms'
+    } [key];
+    $(`#output-${key}`).textContent = `${key==='speed'?value.toFixed(2):key==='gain'&&value>0?'+'+value:value}${unit}`;
+  }
+});
+$('#role-editor').addEventListener('change', event => {
+  const key = event.target.dataset.roleField;
+  if (key === 'name') {
+    const role = selectedRoleData();
+    role.name = role.name.trim() || '未命名角色';
+    renderRoles();
+    renderLines();
+  } else if (key === 'seed') event.target.value = selectedRoleData().seed;
+});
+
+function addRole(open = true) {
+  const id = uid('role');
+  state.roles.push({
+    id,
+    name: state.roles.length ? '新角色' : '旁白',
+    gender: '男',
+    voice: '成年男声，清晰、自然',
+    traits: '',
+    speed: 1,
+    gain: 0,
+    pause: 250,
+    seed: Math.floor(Math.random() * 1000000),
+    color: palette[state.roles.length % palette.length]
+  });
+  selectedRole = id;
+  change();
+  if (open) {
+    setView('script');
+    renderRoles();
+    renderLines();
+    $('#role-panel-title').scrollIntoView({
+      block: 'start',
+      behavior: 'smooth'
+    });
+    $('[data-role-field="name"]').select();
+  }
+  return id;
+}
+$('#add-role').onclick = () => addRole();
+$('#add-role-page').onclick = () => addRole();
+async function removeRole(id) {
+  if (state.roles.length === 1) {
+    toast('至少保留一位角色。');
+    return;
+  }
+  const count = state.lines.filter(line => line.role === id).length;
+  const replacement = state.roles.find(role => role.id !== id);
+  if (!await ask('删除这个角色？', `${count?`${count} 句台词将改由「${replacement.name}」演绎。`:'当前没有台词使用该角色。'}角色设置会被移除。`, '删除角色')) return;
+  state.lines.forEach(line => {
+    if (line.role === id) line.role = replacement.id;
+  });
+  state.roles = state.roles.filter(role => role.id !== id);
+  selectedRole = replacement.id;
+  change();
+  renderRoles();
+  renderLines();
+  renderRoleCards();
+}
+
+function renderRoleCards() {
+  $('#roles-grid').innerHTML = state.roles.map(role => `<article class="role-card"><div class="role-intro"><div class="role-avatar" style="color:${roleColor(role)}">${escapeHTML(role.name.slice(0,1))}</div><div><strong>${escapeHTML(role.name)}</strong><span>${escapeHTML(role.gender)} · ${state.lines.filter(line=>line.role===role.id).length} 句台词</span></div></div><p>${escapeHTML(role.voice)}${role.traits?`<br>${escapeHTML(role.traits)}`:''}</p><div class="role-stats"><span>${Number(role.speed??1).toFixed(2)}× 语速</span><span>${Number(role.gain??0)} dB</span><span>${Number(role.pause??250)} ms 停顿</span></div><div class="role-card-actions"><button class="button" data-show-dialogue="${escapeHTML(role.id)}">查看台词 ${icon('script')}</button><button class="button subtle" data-edit-role="${escapeHTML(role.id)}">编辑声线 ${icon('chevron')}</button></div></article>`).join('') || '<div class="empty-state">还没有角色。点击「新增角色」开始。</div>';
+}
+function showRoleDialogue(roleId) {
+  dialogueRole = roleId;
+  selectedRole = roleId;
+  $('#script-search').value = '';
+  setView('script');
+  renderRoles();
+  renderLines();
+  $('#dialogue-role').scrollIntoView({block: 'center', behavior: 'smooth'});
+  $('#dialogue-role').focus({preventScroll: true});
+}
+
+$('#roles-grid').onclick = event => {
+  const dialogue = event.target.closest('[data-show-dialogue]');
+  if (dialogue) return showRoleDialogue(dialogue.dataset.showDialogue);
+  const button = event.target.closest('[data-edit-role]');
+  if (button) {
+    selectedRole = button.dataset.editRole;
+    setView('script');
+    renderRoles();
+    $('#role-panel-title').scrollIntoView({
+      block: 'start',
+      behavior: 'smooth'
+    });
+  }
+};
+
+function renderModels() {
+  const models = state.models.length ? state.models : [{
+    id: 'q4',
+    label: 'Breeze · Q4',
+    available: true
+  }, {
+    id: 'q8',
+    label: 'Breeze · Q8',
+    available: false
+  }];
+  $('#model-select').innerHTML = models.map(model => `<option value="${escapeHTML(model.id)}" ${model.id===state.model?'selected':''} ${!model.available?'disabled':''}>${escapeHTML(model.label)}${!model.available?' · 未就绪':''}</option>`).join('');
+  $('#footer-model').textContent = `${models.find(model => model.id === state.model)?.label || state.model.toUpperCase()} · CPU 工作台`;
+  const cloneHelp = '复用角色参考音，演绎词调整语速、停顿和已有表演参考。';
+  $('#model-help').textContent = state.model === 'qwen3'
+    ? '已设计的角色使用 Qwen3，其余角色沿用已有声线。演绎词调整节奏、停顿和已有参考口吻。'
+    : state.model === 'zipvoice' ? cloneHelp : '依据音色、人设和逐句演绎指令生成声音。';
+}
+$('#model-select').onchange = event => {
+  state.model = event.target.value;
+  change();
+  renderModels();
+};
+
+function validMedia(url) {
+  if (typeof url !== 'string' || !url.trim()) return null;
+  try {
+    const parsed = new URL(url, location.origin);
+    return parsed.origin === location.origin && ['http:', 'https:'].includes(parsed.protocol) ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatTime(seconds) {
+  seconds = Math.max(0, Math.floor(Number(seconds) || 0));
+  return `${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`;
+}
+
+function renderPreview() {
+  const preview = state.preview,
+    url = preview?.url ? validMedia(preview.url) : null;
+  $('#listen-title').textContent = preview?.title || state.chapter;
+  const stale = url && (dirty || ('stale' in preview ? preview.stale === true : preview.rev !== undefined && preview.rev !== state.rev));
+  const unverified = url && !stale && preview.stale === null;
+  $('#preview-state').textContent = url ? (stale ? '上次版本' : unverified ? '版本待核对' : '可试听') : '尚未生成';
+  $('#preview-caption').textContent = url ? (stale ? '剧本或设置已有修改，此处保留上次生成的音频。' : unverified ? '保留的音频可回听，生成时的书稿版本暂无法核对。' : '回听章节节奏，检查角色衔接与句尾停顿。') : '整章生成后，在这里回听与下载。';
+  $('#preview-play').disabled = !url;
+  $('#audio-seek').disabled = !url;
+  $('#preview-download').hidden = !url;
+  if (url) $('#preview-download').href = url;
+  $('#preview-download').download = `${state.title}_${state.chapter}.mp3`;
+  if (previewSource !== url) {
+    previewSource = url || '';
+    if (activeAudioKind === 'preview') {
+      audio.pause();
+      audio.removeAttribute('src');
+      activeAudioKind = '';
+    }
+    $('#audio-seek').value = 0;
+  }
+  updateAudioUI();
+  drawWave();
+}
+
+function drawWave() {
+  const canvas = $('#waveform'),
+    ratio = window.devicePixelRatio || 1,
+    width = canvas.clientWidth,
+    height = canvas.clientHeight;
+  if (!width) return;
+  canvas.width = width * ratio;
+  canvas.height = height * ratio;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(ratio, ratio);
+  const peaks = state.preview?.peaks;
+  const progress = activeAudioKind === 'preview' && audio.duration ? audio.currentTime / audio.duration : 0;
+  ctx.clearRect(0, 0, width, height);
+  if (!Array.isArray(peaks) || !peaks.length) {
+    ctx.strokeStyle = '#80718f';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, height / 2);
+    ctx.lineTo(width, height / 2);
+    ctx.stroke();
+    return;
+  }
+  const bars = Math.floor(width / 4);
+  for (let i = 0; i < bars; i++) {
+    const from = Math.floor(i * peaks.length / bars),
+      to = Math.max(from + 1, Math.floor((i + 1) * peaks.length / bars));
+    let peak = 0;
+    for (let j = from; j < Math.min(to, peaks.length); j++) {
+      const value = peaks[j];
+      peak = Math.max(peak, Math.abs(Array.isArray(value) ? Math.max(...value.map(Math.abs)) : Number(value) || 0));
+    }
+    const barHeight = Math.max(2, Math.min(1, peak) * (height - 3));
+    ctx.fillStyle = i / bars <= progress ? '#c5b2de' : '#756584';
+    ctx.fillRect(i * 4, (height - barHeight) / 2, 2, barHeight);
+  }
+}
+
+function updateAudioUI() {
+  const previewPlaying = activeAudioKind === 'preview' && !audio.paused;
+  $('#preview-play').innerHTML = icon(previewPlaying ? 'pause' : 'play');
+  $('#preview-play').setAttribute('aria-label', previewPlaying ? '暂停章节试听' : '播放章节试听');
+  const current = activeAudioKind === 'preview' ? audio.currentTime : 0,
+    duration = activeAudioKind === 'preview' && Number.isFinite(audio.duration) ? audio.duration : state.preview?.duration || 0;
+  $('#audio-time').textContent = `${formatTime(current)} / ${formatTime(duration)}`;
+  $('#audio-seek').value = duration ? current / duration * 1000 : 0;
+  drawWave();
+}
+async function playAudio(url, kind, clip = null) {
+  const safe = validMedia(url);
+  if (!safe) {
+    toast('音频地址无效，必须使用当前工作室的音频。');
+    return;
+  }
+  const sameClip = (activeAudioClip?.start ?? null) === (clip?.start ?? null) && (activeAudioClip?.end ?? null) === (clip?.end ?? null);
+  if (audio.src === safe && !audio.paused && sameClip) {
+    audio.pause();
+    return;
+  }
+  if (audio.src !== safe) audio.src = safe;
+  else if (!clip && activeAudioKind !== kind) audio.currentTime = 0;
+  activeAudioClip = clip || null;
+  if (clip) audio.currentTime = clip.start;
+  activeAudioKind = kind;
+  try {
+    await audio.play();
+  } catch (error) {
+    if (error.name !== 'AbortError') toast(`无法播放音频：${error.message}`);
+  }
+  updateAudioUI();
+}
+$('#preview-play').onclick = () => previewSource && playAudio(previewSource, 'preview');
+$('#audio-seek').oninput = event => {
+  if (activeAudioKind !== 'preview' && previewSource) {
+    audio.src = previewSource;
+    activeAudioKind = 'preview';
+    activeAudioClip = null;
+  }
+  if (Number.isFinite(audio.duration)) audio.currentTime = Number(event.target.value) / 1000 * audio.duration;
+  updateAudioUI();
+};
+['play', 'pause', 'timeupdate', 'loadedmetadata', 'ended'].forEach(name => audio.addEventListener(name, updateAudioUI));
+audio.addEventListener('timeupdate', () => {
+  if (activeAudioClip && audio.currentTime >= activeAudioClip.end) {
+    audio.pause();
+    activeAudioClip = null;
+  }
+});
+audio.addEventListener('error', () => toast('音频暂时无法读取，请刷新生成记录后重试。'));
+new ResizeObserver(() => {
+  drawWave();
+  resizeAllLines();
+}).observe($('#workspace'));
+
+async function generate(kind, lineId, button) {
+  if (operation || switchingChapter) return;
+  if (kind === 'line' && !state.lines.find(line => line.id === lineId)?.text.trim()) {
+    toast('请先填写这句台词。');
+    return;
+  }
+  const selected = kind === 'line' ? state.lines.filter(line => line.id === lineId) : state.lines;
+  if (selected.some(line => !line.text.trim())) {
+    toast('请填写或删除空白台词后再生成。');
+    return;
+  }
+  if (state.roles.some(role => !role.name.trim())) {
+    toast('请先填写角色名称。');
+    return;
+  }
+  if (selected.length > 800 || selected.reduce((sum, line) => sum + line.text.length, 0) > 40000) {
+    notice('单次最多生成 800 句、40,000 字。可使用逐句生成处理更长章节。');
+    return;
+  }
+  if (selected.some(line => line.text.length > 2400 || line.direction.length > 300)) {
+    notice('单句台词最多 2,400 字，演绎指令最多 300 字。请拆分过长台词后再生成。');
+    return;
+  }
+  operation = true;
+  updateStatus();
+  if (button) button.disabled = true;
+  try {
+    if (!await save()) return;
+    const rev = state.rev;
+    const result = await api('/api/jobs', {
+      method: 'POST',
+      body: JSON.stringify({
+        kind,
+        ...(lineId ? {
+          lineId
+        } : {}),
+        rev
+      })
+    });
+    if (lineId) jobTargets.set(result.id, lineId);
+    toast(kind === 'chapter' ? '本章已加入生成队列，可在生成记录中查看进度。' : '本句已加入生成队列。');
+    await refreshJobs();
+    schedulePoll();
+  } catch (error) {
+    notice(`无法开始生成：${error.message}`, '', null, true);
+  } finally {
+    operation = false;
+    if (button) button.disabled = false;
+    updateStatus();
+  }
+}
+$('#generate-chapter').onclick = () => generate('chapter');
+const doneStatuses = ['done', 'completed', 'succeeded', 'success'];
+
+function jobDone(job) {
+  return doneStatuses.includes(job.status);
+}
+
+function jobActive(job) {
+  return ['queued', 'running', 'pending', 'processing'].includes(job.status);
+}
+
+function formatJobMetrics(job) {
+  const parts = [];
+  if (Number.isFinite(job.integratedLufs)) {
+    parts.push(`整体响度 ${job.integratedLufs.toFixed(1)} LUFS`);
+  }
+  if (Number.isFinite(job.truePeakDbtp)) {
+    parts.push(`真峰值 ${job.truePeakDbtp.toFixed(1)} dBTP`);
+  }
+  if (typeof job.elapsed === 'number' && Number.isFinite(job.elapsed) && job.elapsed >= 0) {
+    parts.push(`耗时 ${job.elapsed.toLocaleString('zh-CN', { maximumFractionDigits: 1 })} 秒`);
+  }
+  if (typeof job.peakMemoryMiB === 'number' && Number.isFinite(job.peakMemoryMiB) && job.peakMemoryMiB >= 0) {
+    const memory = job.peakMemoryMiB >= 1024
+      ? `${(job.peakMemoryMiB / 1024).toFixed(2)} GiB`
+      : `${job.peakMemoryMiB.toLocaleString('zh-CN', { maximumFractionDigits: 1 })} MiB`;
+    parts.push(`峰值 RSS ${memory}`);
+  }
+  return parts.join(' · ');
+}
+
+function renderJobs() {
+  $('#nav-job-count').textContent = jobs.length;
+  const sorted = [...jobs].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  $('#jobs-list').innerHTML = sorted.length ? sorted.map(job => {
+    const status = jobDone(job) ? '已完成' : ({
+        queued: '排队中',
+        pending: '等待中',
+        running: '生成中',
+        processing: '处理中',
+        failed: '生成失败',
+        cancelled: '已取消'
+      } [job.status] || job.status),
+      total = Number(job.total) || 1,
+      progress = Math.min(100, Math.max(0, Number(job.progress) / total * 100 || 0)),
+      url = validMedia(job.url);
+    return `<article class="job-card"><div class="job-symbol">${icon(job.kind==='line'?'wave':'book')}</div><div class="job-main"><strong>${escapeHTML(job.label|| (job.kind==='line'?'单句生成':state.chapter))}</strong><p>${job.chapter ? `${escapeHTML(job.chapter)} · ` : ''}${escapeHTML(job.createdAt?new Date(job.createdAt).toLocaleString('zh-CN'): '刚刚创建')}${job.model?` · ${escapeHTML(job.model.toUpperCase())}`:''}${job.duration?` · 音频 ${formatTime(job.duration)}`:''}</p>${formatJobMetrics(job)?`<p class="job-measurements">${escapeHTML(formatJobMetrics(job))}</p>`:''}${job.error?`<p class="form-error">${escapeHTML(typeof job.error==='string'?job.error:job.error.message||'生成失败')}</p>`:''}${jobActive(job)?`<div class="job-progress" role="progressbar" aria-label="生成进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(progress)}"><span style="width:${progress}%"></span></div>`:''}</div><span class="job-status ${job.status==='failed'?'failed':''}">${escapeHTML(status)}${jobActive(job)?` ${Number(job.progress)||0}/${total}`:''}</span>${url?`<div class="job-actions"><button class="icon-button" data-play-job="${escapeHTML(job.id)}" aria-label="试听${escapeHTML(job.label||'生成音频')}" title="试听">${icon('play')}</button><a class="icon-button" href="${escapeHTML(url)}" download aria-label="下载${escapeHTML(job.label||'生成音频')}" title="下载">${icon('download')}</a></div>`:''}</article>`;
+  }).join('') : `<div class="empty-state">${icon('headphones')}<p>还没有生成记录。先从一句台词开始试听。</p></div>`;
+}
+$('#jobs-list').onclick = event => {
+  const button = event.target.closest('[data-play-job]');
+  if (button) {
+    const job = jobs.find(job => job.id === button.dataset.playJob);
+    if (job?.url) playAudio(job.url, 'job');
+  }
+};
+async function refreshJobs(forceLibrary = false) {
+  const epoch = stateEpoch;
+  const chapterId = state.chapterId;
+  const revision = state.rev;
+  const request = ++audioRequest;
+  try {
+    const remote = await api('/api/state');
+    if (request !== audioRequest || epoch !== stateEpoch || switchingChapter || saving || revision !== state.rev) return;
+    const nextJobs = remote.jobs || [];
+    const jobsChanged = JSON.stringify(nextJobs) !== JSON.stringify(jobs);
+    const newChapterAudio = nextJobs.some(job => job.kind === 'chapter' && jobDone(job) && job.url && !jobs.some(old => old.id === job.id && jobDone(old) && old.url === job.url));
+    const versionChanged = remote.rev !== serverRevision;
+    serverRevision = remote.rev;
+    if (jobsChanged) {
+      jobs = nextJobs;
+      renderJobs();
+    }
+    let previewChanged = false;
+    if ((remote.chapterId || null) === (chapterId || null)) {
+      const nextPreview = remote.preview && remote.rev !== state.rev ? {...remote.preview, stale: null} : remote.preview;
+      previewChanged = JSON.stringify(nextPreview) !== JSON.stringify(state.preview);
+      if (previewChanged) {
+        state.preview = nextPreview;
+        renderPreview();
+      }
+      if (previewChanged || jobsChanged) updateLineAudio();
+      loadChapterCues();
+    }
+    if (forceLibrary || versionChanged || previewChanged || newChapterAudio) loadLibrary();
+    if (!connected) connection(true);
+  } catch (error) {
+    if (currentView === 'jobs') notice(`生成记录读取失败：${error.message}`, '重试', () => refreshJobs(), true);
+  }
+}
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => {
+    await refreshJobs();
+    schedulePoll();
+  }, jobs.some(jobActive) ? 2000 : 7000);
+}
+$('#refresh-jobs').onclick = () => refreshJobs(true);
+window.addEventListener('focus', () => {
+  if (loaded && !switchingChapter && !saving) refreshJobs(true);
+});
+
+function importError(message) {
+  $('#import-error').textContent = message;
+  $('#import-error').hidden = !message;
+}
+$('#import-open').onclick = () => {
+  $('#import-dialog').showModal();
+};
+$('#import-cancel').onclick = () => $('#import-dialog').close();
+$('#import-text').oninput = () => {
+  importData = null;
+  $('#import-chapter-wrap').hidden = true;
+  $('#import-stats').textContent = `${$('#import-text').value.length.toLocaleString('zh-CN')} 字`;
+  importError('');
+};
+$('#import-file').onchange = async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  importLoading = true;
+  $('#import-apply').disabled = true;
+  $('#import-stats').textContent = '正在解析文件…';
+  importError('');
+  try {
+    const result = await api(`/api/import?name=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream'
+      },
+      body: file
+    });
+    if (!result.chapters?.length) throw new Error('文件中没有可导入的章节');
+    importData = result;
+    $('#import-chapter').innerHTML = result.chapters.map((chapter, index) => `<option value="${index}">${escapeHTML(chapter.name)} · ${chapter.text.length.toLocaleString('zh-CN')} 字</option>`).join('');
+    $('#import-chapter-wrap').hidden = false;
+    $('#import-text').value = result.chapters[0].text;
+    $('#import-stats').textContent = `已解析「${result.title||file.name}」，共 ${result.chapters.length} 章`;
+  } catch (error) {
+    importData = null;
+    importError(`导入失败：${error.message}`);
+    $('#import-stats').textContent = '';
+  } finally {
+    importLoading = false;
+    $('#import-apply').disabled = false;
+  }
+};
+$('#import-chapter').onchange = event => {
+  if (importData) $('#import-text').value = importData.chapters[Number(event.target.value)].text;
+};
+
+$('#import-apply').onclick = async () => {
+  if (importLoading) return;
+  const text = $('#import-text').value.trim();
+  if (!text) {
+    importError('请选择文件或粘贴章节文本。');
+    return;
+  }
+  const replace = $('input[name="import-mode"]:checked').value === 'replace';
+  if (replace && state.lines.length) {
+    $('#import-dialog').close();
+    if (!await ask('替换当前剧本？', `当前 ${state.lines.length} 句剧本会被导入内容替换，角色设置和生成记录会保留。`, '替换剧本')) {
+      $('#import-dialog').showModal();
+      return;
+    }
+  }
+  if (!state.roles.length) addRole(false);
+  const {
+    lines,
+    unassignedQuotes
+  } = parseScriptText(text, state.roles, () => uid('line'));
+  state.lines = replace ? lines : [...state.lines, ...lines];
+  dialogueRole = '';
+  $('#script-search').value = '';
+  if (importData && replace) {
+    state.title = importData.title || state.title;
+    state.chapter = importData.chapters[Number($('#import-chapter').value)]?.name || state.chapter;
+  }
+  change();
+  renderAll();
+  setView('script');
+  $('#import-dialog').close();
+  toast(`已${replace?'导入':'追加'} ${lines.length} 句剧本，请检查说话人后保存。`);
+  if (unassignedQuotes) {
+    notice(`${unassignedQuotes} 处引文没有明确的已知说话人，已单独拆句并暂交旁白。请逐句检查并分配角色。`);
+  }
+};
+loadState();
