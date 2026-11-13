@@ -2511,7 +2511,6 @@ h1 {
 .dialogue-picker select { min-width: 160px; max-width: 100%; min-height: 40px; padding: 7px 30px 7px 12px; background: var(--violet-soft); color: var(--violet-dark); border: 1px solid #d5cce8; border-radius: 7px; font-size: 13px; }
 .script-meta { gap: 12px; flex-wrap: wrap; font-size: 12px; color: #6b6173; }
 .script-meta > span:last-child { color: #786c83; }
-.role-dialogue { display: flex; grid-column: 1 / -1; justify-self: start; min-height: 40px; margin-bottom: 14px; font-size: 12px; }
 .role-form .role-sample { margin-bottom: 8px; }
 .role-card-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 .role-card-actions .button { font-size: 12px; min-height: 40px; }
