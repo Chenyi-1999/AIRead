@@ -8,8 +8,11 @@ import sys
 import zipfile
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent))
-from book_import import Prose, decode
+if __package__:
+    from ..book_import import Prose, decode
+else:
+    sys.path.insert(0, str(HERE.parent))
+    from book_import import Prose, decode
 
 
 # Paragraph numbers refer to the EPUB body after removing its heading.

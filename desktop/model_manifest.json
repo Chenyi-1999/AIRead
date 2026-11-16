@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "model_family": "Qwen3-TTS 12Hz 1.7B / ServeurpersoCom qwentts.cpp",
+  "license": "Apache-2.0",
+  "verified_at": "2026-11-14 Asia/Shanghai",
+  "upstream": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF",
+  "source": "https://modelscope.cn/models/tardigrade4ai/Qwen3-TTS-GGUF",
+  "revision": "ef827021b75965cb2f07ae51fa54b1c5160fec8f",
+  "verification": "ModelScope repo/files API SHA256/Size match upstream LFS; real ranged GET returned GGUF v3 and 206 via cdn-lfs-cn-1.modelscope.cn. No Hugging Face fallback.",
+  "files": [
+    {
+      "name": "qwen-talker-1.7b-base-Q4_K_M.gguf",
+      "role": "base",
+      "size": 1219245248,
+      "sha256": "ea393ebaf2167ea23ce9fc18b093822851358a950d7075cd47ab4f6ce23e887d",
+      "urls": ["https://modelscope.cn/models/tardigrade4ai/Qwen3-TTS-GGUF/resolve/ef827021b75965cb2f07ae51fa54b1c5160fec8f/qwen-talker-1.7b-base-Q4_K_M.gguf"]
+    },
+    {
+      "name": "qwen-talker-1.7b-voicedesign-Q4_K_M.gguf",
+      "role": "voice_design",
+      "size": 1182630816,
+      "sha256": "7605ed0cc5e72059f27468c27f70c070e05d1cc0c7b1c76bfb9cba717a59eee3",
+      "urls": ["https://modelscope.cn/models/tardigrade4ai/Qwen3-TTS-GGUF/resolve/ef827021b75965cb2f07ae51fa54b1c5160fec8f/qwen-talker-1.7b-voicedesign-Q4_K_M.gguf"]
+    },
+    {
+      "name": "qwen-tokenizer-12hz-Q8_0.gguf",
+      "role": "codec",
+      "size": 291150624,
+      "sha256": "1883beeed99348fc35e23dd225e9082f93f6f8c109330a33d935baa8acdbfd94",
+      "urls": ["https://modelscope.cn/models/tardigrade4ai/Qwen3-TTS-GGUF/resolve/ef827021b75965cb2f07ae51fa54b1c5160fec8f/qwen-tokenizer-12hz-Q8_0.gguf"]
+    }
+  ]
+}

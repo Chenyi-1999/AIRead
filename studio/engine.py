@@ -6,6 +6,7 @@ The web process uses the standard library; sherpa runs in an isolated worker.
 """
 import array
 from contextlib import nullcontext
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -21,14 +22,22 @@ import time
 import uuid
 import wave
 
+try:
+    from . import prosody as scene_prosody
+except ImportError:
+    import prosody as scene_prosody
+
 
 MAX_LINES = 800
+DESKTOP_MAX_LINES = 2000
 MAX_TEXT = 40000
 CHUNK_CHARS = 90
 SAMPLE_RATE = 24000
+NATIVE_CLONE_MODELS = ("indextts2", "indextts25", "cosyvoice3")
 MAX_DURATION = 7200
 TARGET_LUFS = -18.0
 TRUE_PEAK_DBTP = -1.5
+CUE_LU_TOLERANCE = 0.45
 RENDER_VERSION = 3
 QWEN_MIX_VERSION = 1
 QWEN_EDGE_SILENCE_SECONDS = 0.45
@@ -59,6 +68,25 @@ def _root():
 
 def _cache_dir():
     return Path(os.environ.get("AIREAD_DATA", str(_root() / "data"))) / "voice-anchors"
+
+
+def ffmpeg_binary():
+    """Find an explicitly packaged FFmpeg before consulting the host PATH."""
+    configured = os.environ.get("AIREAD_FFMPEG")
+    if configured:
+        if not Path(configured).is_file():
+            raise RuntimeError("AIREAD_FFMPEG does not point to an executable file")
+        return configured
+    binary = shutil.which("ffmpeg")
+    if binary:
+        return binary
+    if os.environ.get("AIREAD_DESKTOP") == "1":
+        try:
+            import imageio_ffmpeg
+            return imageio_ffmpeg.get_ffmpeg_exe()
+        except (ImportError, RuntimeError):
+            pass
+    raise RuntimeError("ffmpeg is required")
 
 
 def _identity(role):
@@ -144,9 +172,32 @@ def import_anchor(role, wav, text):
     return fingerprint
 
 
-def _load_anchor(role):
+def _anchor_stat(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=256)
+def _validated_anchor_checksum(path, signature):
+    """Cache validation of immutable reference files, retaining only a digest."""
+    if signature[2] > 180 * SAMPLE_RATE * 4 + 4096:
+        raise ValueError("Anchor audio is too large")
+    _wave_stats(path)
+    checksum = hashlib.sha256(path.read_bytes()).hexdigest()
+    if _anchor_stat(path) != signature:
+        raise ValueError("Anchor audio changed during validation")
+    return checksum
+
+
+def _anchor_checksum(path):
+    path = Path(path).resolve()
+    return _validated_anchor_checksum(path, _anchor_stat(path))
+
+
+def _load_anchor(role, data_dir=None):
     fingerprint, _ = _identity(role)
-    folder = _cache_dir() / fingerprint
+    cache = Path(data_dir) / "voice-anchors" if data_dir is not None else _cache_dir()
+    folder = cache / fingerprint
     try:
         meta = folder / "anchor.json"
         if meta.stat().st_size > 8192:
@@ -157,11 +208,10 @@ def _load_anchor(role):
             return None
         transcript = _text(record["text"], 1000, "anchor transcript")
         audio = folder / filename
-        if not transcript or audio.stat().st_size > 180 * SAMPLE_RATE * 4 + 4096:
+        if not transcript:
             return None
-        if hashlib.sha256(audio.read_bytes()).hexdigest() != record["sha256"]:
+        if _anchor_checksum(audio) != record["sha256"]:
             return None
-        _wave_stats(audio)
         return audio, transcript
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -275,10 +325,13 @@ def _instruction(profile, direction):
 
 
 class _Runner:
-    def __init__(self, progress, total):
+    def __init__(self, progress, total, desktop=False):
         self.progress, self.total, self.current, self.label = progress, total, 0, "准备音频"
         self.peak_kib = None
-        self.deadline = time.monotonic() + _number(os.environ.get("AIREAD_JOB_TIMEOUT"), 14400, 30, 86400)
+        timeout = _number(os.environ.get("AIREAD_JOB_TIMEOUT"), 14400, 30, 86400)
+        # Long local chapters are bounded by each native cue and FFmpeg process.
+        self.deadline = (math.inf if desktop and "AIREAD_JOB_TIMEOUT" not in os.environ
+                         else time.monotonic() + timeout)
         self.timeout = _number(os.environ.get("AIREAD_CUE_TIMEOUT"), 420, 5, 1800)
         self.cue_deadline = None
         threads = int(_number(os.environ.get("AIREAD_THREADS"), 4, 1, min(16, os.cpu_count() or 1)))
@@ -325,12 +378,13 @@ class _Runner:
                 source.seek(0)
             process = subprocess.Popen([str(arg) for arg in args], stdin=source if source is not None else subprocess.DEVNULL,
                                        stdout=log, stderr=log, env=self.env,
-                                       start_new_session=(os.name == "posix"))
+                                       start_new_session=(os.name == "posix"),
+                                       **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}))
             next_progress = time.monotonic() + 1
             try:
                 while process.poll() is None:
                     try:
-                        status = Path("/proc/%s/status" % process.pid).read_text()
+                        status = Path("/proc/%s/status" % process.pid).read_text() if os.name == "posix" else ""
                         match = re.search(r"^VmHWM:\s+(\d+)\s+kB", status, re.M)
                         if match:
                             self.peak_kib = max(self.peak_kib or 0, int(match.group(1)))
@@ -357,10 +411,42 @@ class _Runner:
 def _prosody(direction):
     """Bounded signal processing, not instruction-conditioned ZipVoice inference."""
     slow = any(word in direction for word in ("缓慢", "放慢", "低沉", "低声", "轻声", "悲伤", "犹豫", "沉思", "哽咽", "从容"))
-    fast = any(word in direction for word in ("急促", "快速", "加快", "激动", "愤怒", "兴奋", "紧张", "急切", "催促"))
+    fast = any(word in direction for word in ("急促", "快速", "加快", "略快", "稍快", "略提速", "激动", "愤怒", "兴奋", "紧张", "急切", "催促"))
     tempo = 1.07 if fast and not slow else 0.94 if slow and not fast else 1.0
     pause = 1.3 if slow else 0.8 if fast else 1.0
     return tempo, pause
+
+
+@lru_cache(maxsize=4)
+def _rubberband_available(ffmpeg):
+    """Probe the actual bundled binary once; older FFmpeg retains a safe fallback."""
+    try:
+        result = subprocess.run([str(ffmpeg), "-hide_banner", "-filters"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return result.returncode == 0 and bool(re.search(rb"\brubberband\s", result.stdout))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _delivery_filter(speed, pitch, rubberband):
+    """Return an applied filter and the actual (bounded) pitch adjustment."""
+    if not pitch:
+        return "atempo=%.5f" % speed, 0.0, "none"
+    if rubberband:
+        ratio = 2 ** (pitch / 12)
+        return ("rubberband=tempo=%.5f:pitch=%.8f:formant=preserved:pitchq=quality:"
+                "transients=mixed:detector=soft:smoothing=on" % (speed, ratio), pitch,
+                "rubberband-formant-preserved")
+    # Older local FFmpeg builds lack librubberband. A <=0.3-semitone sample-rate
+    # shift plus reciprocal time correction keeps tempo independent and limits
+    # the fallback's unavoidable formant movement to less than two percent.
+    pitch = max(-0.3, min(0.3, pitch))
+    rate = round(SAMPLE_RATE * 2 ** (pitch / 12))
+    ratio = rate / SAMPLE_RATE
+    actual = 12 * math.log2(ratio)
+    return ("asetrate=%d,aresample=%d,atempo=%.5f" % (rate, SAMPLE_RATE, speed / ratio),
+            round(actual, 5), "sample-rate-bounded-fallback")
 
 
 def _has_speech(text):
@@ -376,23 +462,39 @@ def _peak_limiter(ceiling):
 
 def _level_cue(runner, ffmpeg, raw, processed, temp, index, pre, measured, gain):
     target = TARGET_LUFS + gain
-    # A constant measured trim preserves phrasing. Short gated phrases can cause
-    # FFmpeg's dynamic loudnorm mode to attenuate an already quiet clip severely.
+    # Always correct the original take so successive limiter passes don't stack.
     trim = target - measured["input_i"]
-    for attempt in range(3):
-        filters = pre + ",aformat=sample_fmts=fltp,volume=%.4fdB," % trim + _peak_limiter("0.81283")
-        runner.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-threads", str(runner.threads),
-                    "-filter_threads", str(runner.threads), "-i", raw, "-af", filters,
-                    "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", processed], 120)
-        _wave_stats(processed)
-        actual = _measure(runner, ffmpeg, ["-i", processed], temp, "cue-%d-output-%d" % (index, attempt))
-        delta = target - actual["input_i"]
-        if abs(delta) <= .45:
-            return actual
-        trim += max(-12, min(12, delta))
-    if gain == 0 and abs(delta) > .8:
-        raise ValueError("台词响度对齐失败：目标 %.1f LUFS，实测 %.1f" % (target, actual["input_i"]))
-    return actual
+    ceiling_db = -1.8
+    best = None
+    trial = temp / ("cue-%d-level-trial.wav" % index)
+    try:
+        for attempt in range(5):
+            output = processed if best is None else trial
+            filters = pre + ",aformat=sample_fmts=fltp,volume=%.4fdB," % trim
+            filters += _peak_limiter("%.8f" % (10 ** (ceiling_db / 20)))
+            runner.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-threads", str(runner.threads),
+                        "-filter_threads", str(runner.threads), "-i", raw, "-af", filters,
+                        "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", output], 120)
+            _wave_stats(output)
+            actual = _measure(runner, ffmpeg, ["-i", output], temp, "cue-%d-output-%d" % (index, attempt))
+            delta = target - actual["input_i"]
+            if actual["input_tp"] <= TRUE_PEAK_DBTP:
+                if best is None or abs(delta) < abs(target - best["input_i"]):
+                    if output != processed:
+                        os.replace(output, processed)
+                    best = actual
+                if abs(delta) <= CUE_LU_TOLERANCE:
+                    break
+            else:
+                ceiling_db -= actual["input_tp"] - TRUE_PEAK_DBTP + 0.15
+            trim += max(-12, min(12, delta))
+    finally:
+        trial.unlink(missing_ok=True)
+    if best is None:
+        raise ValueError("台词真峰值未能降到 %.1f dBTP 以内" % TRUE_PEAK_DBTP)
+    # Short or transient-heavy cues can reach the peak ceiling before the LUFS
+    # target. Keep the closest safe WAV; the encoded master is checked separately.
+    return best
 
 
 def _expressive_reference(identity, direction, base):
@@ -420,7 +522,7 @@ def _model_stamp(paths):
     return [(str(path.resolve()), path.stat().st_size, path.stat().st_mtime_ns) for path in paths]
 
 
-def _cue_key(role, text, direction, model_stamp, anchor, model_choice):
+def _cue_key(role, text, direction, model_stamp, anchor, model_choice, performance=None):
     identity, profile = _identity(role)
     reference = hashlib.sha256(anchor[0].read_bytes()).hexdigest() if anchor else None
     value = {"version": RENDER_VERSION, "identity": identity, "text": text,
@@ -430,6 +532,8 @@ def _cue_key(role, text, direction, model_stamp, anchor, model_choice):
              "gain": _number(role.get("gain"), 0, -18, 12)}
     if model_choice == "qwen3":
         value["qwenMixVersion"] = QWEN_MIX_VERSION
+    if model_choice in ("qwen3", *NATIVE_CLONE_MODELS) and performance is not None:
+        value["performance"] = performance
     if model_choice not in ("zipvoice", "qwen3"):
         value["instruction"] = _instruction(profile, direction)
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
@@ -597,18 +701,19 @@ def qwen_files(root=None):
     return files
 
 
-def _qwen_voice(role, anchor):
+def _qwen_voice(role, anchor, data_dir=None):
     """Use Qwen only for an installed design marker bound to this exact reference."""
     if anchor is None:
         return False
     identity, _ = _identity(role)
-    marker = _cache_dir() / identity / "qwen3.json"
+    cache = Path(data_dir) / "voice-anchors" if data_dir is not None else _cache_dir()
+    marker = cache / identity / "qwen3.json"
     try:
         if marker.stat().st_size > 8192:
             return False
         record = json.loads(marker.read_text(encoding="utf-8"))
         return (isinstance(record, dict) and record.get("version") == 1 and
-                record.get("sha256") == hashlib.sha256(anchor[0].read_bytes()).hexdigest())
+                record.get("sha256") == _anchor_checksum(anchor[0]))
     except (OSError, ValueError, TypeError):
         return False
 
@@ -758,7 +863,7 @@ def _qwen_sample(runner, ffmpeg, role, anchor, temp, index, force=False):
         pending.unlink(missing_ok=True)
 
 
-def _designed_qwen_anchor(runner, ffmpeg, files, role, character, temp, index):
+def _designed_qwen_anchor(runner, ffmpeg, files, role, character, temp, index, publish_sample=True):
     if _qwen_resident_info() is not None:
         raise RuntimeError("Qwen3 正在录制章节，请等本章完成后再生成修改后的角色声线")
     model = Path(os.environ.get("AIREAD_QWEN_DESIGN_MODEL", str(_root() / "studio/qwen-cpu/models/qwen-talker-1.7b-voicedesign-Q4_K_M.gguf")))
@@ -777,7 +882,10 @@ def _designed_qwen_anchor(runner, ffmpeg, files, role, character, temp, index):
     anchor = _load_anchor(role)
     if anchor is None:
         raise RuntimeError("Qwen3 角色参考音保存失败")
-    _qwen_sample(runner, ffmpeg, role, anchor, temp, index, force=True)
+    if publish_sample:
+        _qwen_sample(runner, ffmpeg, role, anchor, temp, index, force=True)
+    else:
+        (_cache_dir() / identity / "sample.mp3").unlink(missing_ok=True)
     marker = _cache_dir() / identity / "qwen3.json"
     pending = marker.with_name(uuid.uuid4().hex + ".qwen3.tmp")
     try:
@@ -803,14 +911,81 @@ def _designed_anchor(runner, ffmpeg, binary, model, role, temp, index):
         return clean, transcript
 
 
-def render(state, kind, line_id, job_dir, progress):
+def voice_sample_details(role, model, *, data_dir=None):
+    """Describe the exact persistent reference used by subsequent synthesis.
+
+    Reviews use the immutable WAV itself. Making the optional, normalized MP3
+    during a later render must not invalidate a user's approval of this voice.
+    An arbitrary legacy role-ID sample cannot establish a voice identity.
+    """
+    model = {"q4_k": "q4", "q8_0": "q8"}.get(str(model).lower(), str(model).lower())
+    if model not in ("q4", "q8", "zipvoice", "qwen3", *NATIVE_CLONE_MODELS):
+        raise ValueError("Unsupported audition model")
+    anchor = _load_anchor(role, data_dir=data_dir)
+    if anchor is None or (model in ("qwen3", *NATIVE_CLONE_MODELS) and not _qwen_voice(role, anchor, data_dir=data_dir)):
+        return None
+    identity, _ = _identity(role)
+    try:
+        checksum = _anchor_checksum(anchor[0])
+    except (OSError, ValueError):
+        return None
+    return {"identity": identity, "model": model, "referenceSha256": checksum,
+            "sampleSha256": checksum, "samplePath": anchor[0], "sampleText": anchor[1]}
+
+
+def prepare_voice_sample(role, model, work_dir, progress, backend=None):
+    """Create only a role reference, without synthesizing chapter dialogue.
+
+    The caller serializes this with chapter rendering. A valid imported voice
+    is immediately reusable, while a new voice must be saved before its sample
+    can be returned for review.
+    """
+    existing = voice_sample_details(role, model)
+    if existing is not None:
+        return existing["samplePath"]
+    model = {"q4_k": "q4", "q8_0": "q8"}.get(str(model).lower(), str(model).lower())
+    folder = Path(work_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    runner = _Runner(progress, 1, desktop=backend is not None)
+    runner.report(0, "正在制作 %s 的试听声线" % role.get("name", "角色"))
+    with tempfile.TemporaryDirectory(prefix="voice-review-", dir=folder) as name:
+        temp = Path(name)
+        if backend is not None:
+            backend.ensure_ready(model)
+            if model in NATIVE_CLONE_MODELS:
+                raise RuntimeError("请先在 Qwen3 中准备并确认当前人物的参考声线，再使用其他模型")
+            backend.anchor(role, _load_anchor(role), temp, 0)
+        elif model == "qwen3":
+            character = qwen_cast_role(role) or {"sample": "我听见了。你慢慢说，我在这里听着。"}
+            _designed_qwen_anchor(runner, None, qwen_files(), role, character, temp, 0,
+                                 publish_sample=False)
+        else:
+            # ZipVoice bootstraps an absent voice with the same Q8 designer
+            # used by render. Breeze uses its selected model and then clones
+            # the saved reference during formal production.
+            filename = "breeze-tts-2-q4_k.gguf" if model == "q4" else "breeze-tts-2-q8_0.gguf"
+            binary = _root() / "runtime/build/breeze-cli"
+            weights = _root() / "models" / filename
+            if not binary.is_file() or not weights.is_file():
+                raise RuntimeError("试听所需的 Breeze 运行时或声线设计模型尚未安装")
+            _designed_anchor(runner, ffmpeg_binary(), binary, weights, role, temp, 0)
+    details = voice_sample_details(role, model)
+    if details is None:
+        raise RuntimeError("角色试听参考音保存失败，请重试")
+    runner.report(1, "%s 的试听声线已准备" % role.get("name", "角色"))
+    return details["samplePath"]
+
+
+def render(state, kind, line_id, job_dir, progress, backend=None):
     """Publish only validated complete audio; cache identities never change in-place.
 
-    Each cue is normalized to -18 LUFS before the user's dB adjustment. ZipVoice
-    uses reference identity plus bounded tempo/pause effects for directions. Whole
-    chapter output retains relative manual gains and is true-peak checked after MP3.
+    Each cue is normalized to -18 LUFS before the user's dB adjustment. Qwen
+    scenes use bounded, context-scoped beat effects without changing references;
+    plain/ZipVoice retain direction pacing. The complete MP3 is peak checked.
     """
     started = time.monotonic()
+    comparison = "comparisonReferences" in state if isinstance(state, dict) else False
+    max_duration = 4 * 3600 if backend is not None else MAX_DURATION
     if kind not in ("line", "chapter") or not isinstance(state, dict):
         raise ValueError("Expected a line or chapter render")
     roles, lines = state.get("roles"), state.get("lines")
@@ -824,23 +999,31 @@ def render(state, kind, line_id, job_dir, progress):
         by_id[role["id"]] = role
     if len({str(line.get("id")) for line in lines if isinstance(line, dict)}) != len(lines):
         raise ValueError("Line IDs must be unique")
+    # Keep the full chapter until scene planning: auditioning one line must use
+    # the same surrounding prose, beat plan and cache keys as chapter rendering.
+    all_lines = lines
     if kind == "line":
         lines = [line for line in lines if isinstance(line, dict) and str(line.get("id")) == str(line_id)]
         if len(lines) != 1:
             raise ValueError("The selected line does not exist")
-    if len(lines) > MAX_LINES:
+    if len(lines) > (DESKTOP_MAX_LINES if backend is not None else MAX_LINES):
         raise ValueError("Too many lines in a single chapter render")
     root = _root()
     model_choice = str(state.get("model", "q4")).lower()
     models = {"q4": "breeze-tts-2-q4_k.gguf", "q4_k": "breeze-tts-2-q4_k.gguf",
               "q8": "breeze-tts-2-q8_0.gguf", "q8_0": "breeze-tts-2-q8_0.gguf"}
-    if model_choice not in (*models, "zipvoice", "qwen3"):
+    if model_choice not in (*models, "zipvoice", "qwen3", *(NATIVE_CLONE_MODELS if backend is not None else ())):
         raise ValueError("Unsupported model (choose q4, q8, zipvoice or qwen3)")
     binary = root / "runtime/build/breeze-cli"
     model_dir = Path(os.environ.get("AIREAD_ZIP_MODEL", str(root / "studio/zipvoice/model")))
-    clone_mode = model_choice in ("zipvoice", "qwen3")
-    native = qwen_files(root) if model_choice == "qwen3" else None
-    if model_choice == "qwen3":
+    native_clone = model_choice in NATIVE_CLONE_MODELS
+    expressive = model_choice == "qwen3" or native_clone
+    clone_mode = model_choice in ("zipvoice", "qwen3") or native_clone
+    native = qwen_files(root) if model_choice == "qwen3" and backend is None else None
+    if backend is not None:
+        backend.ensure_ready(model_choice)
+        weights = {model_choice: backend.fingerprint(model_choice)}
+    elif model_choice == "qwen3":
         weights = {"qwen3": _model_stamp(native.values())}
     elif model_choice == "zipvoice":
         try:
@@ -854,9 +1037,10 @@ def render(state, kind, line_id, job_dir, progress):
         if not binary.is_file() or not model.is_file():
             raise RuntimeError("Breeze runtime or selected model is not installed")
         weights = _model_stamp([model, binary])
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise RuntimeError("ffmpeg is required")
+    ffmpeg = ffmpeg_binary()
+    plans = scene_prosody.plan(all_lines, by_id) if expressive else []
+    plans_by_id = {str(line["id"]): plan for line, plan in zip(all_lines, plans)}
+    rubberband = _rubberband_available(ffmpeg) if expressive else False
     cues, text_size = [], 0
     for line in lines:
         if not isinstance(line, dict) or line.get("role") not in by_id:
@@ -868,9 +1052,21 @@ def render(state, kind, line_id, job_dir, progress):
             raise ValueError("Chapter text exceeds the render limit")
         # ZipVoice receives full sentences/paragraphs. Only long inputs split;
         # adjacent short sentences stay together to avoid tiny synthesis units.
-        parts = _chunks(_spoken_text(text), 360 if clone_mode else CHUNK_CHARS)
-        for part_index, part in enumerate(parts):
-            cues.append((line["id"], by_id[line["role"]], part, direction, part_index == len(parts) - 1))
+        spoken = _spoken_text(text)
+        performance = plans_by_id[str(line["id"])] if expressive else None
+        whole_take = _cache_dir().parent / "reviewed-takes" / (
+            reviewed_key(by_id[line["role"]], spoken, direction, model_choice) + ".wav")
+        if not comparison and performance is not None and performance["delivery"] in ("auto", "plain") and whole_take.is_file():
+            # A human-approved whole take outranks inferred internal beats.
+            performance = dict(performance, phase="plain", reviewedWholeTake=True)
+            groups = [(spoken, "plain")]
+        else:
+            groups = scene_prosody.beats(spoken, direction, performance) if performance else [(spoken, "plain")]
+        parts = [(part, phase) for group, phase in groups
+                 for part in _chunks(group, 120 if native_clone else 360 if clone_mode else CHUNK_CHARS)]
+        for part_index, (part, phase) in enumerate(parts):
+            beat = dict(performance, phase=phase, beatIndex=part_index, beatCount=len(parts)) if performance else None
+            cues.append((line["id"], by_id[line["role"]], part, direction, part_index == len(parts) - 1, beat))
     if not cues:
         raise ValueError("There is no text to render")
     job_dir = Path(job_dir)
@@ -879,7 +1075,7 @@ def render(state, kind, line_id, job_dir, progress):
     cue_dir.mkdir(exist_ok=True)
     cache = _cache_dir().parent / "cue-cache"
     cache.mkdir(parents=True, exist_ok=True)
-    runner = _Runner(progress, len(cues) + 1)
+    runner = _Runner(progress, len(cues) + 1, desktop=backend is not None)
     anchors, qc, cache_hits = {}, [], 0
     session = None
     with tempfile.TemporaryDirectory(prefix="render-", dir=str(job_dir)) as temp_name:
@@ -887,13 +1083,30 @@ def render(state, kind, line_id, job_dir, progress):
         try:
             # Resolve all references before loading ZipVoice, so a missing voice's
             # Q8 bootstrap cannot overlap the resident ONNX model in memory.
-            for _, role, text, _, _ in cues:
+            for _, role, text, _, _, _ in cues:
                 identity, _ = _identity(role)
                 if identity in anchors or not _has_speech(text):
                     continue
                 runner.cue_deadline = time.monotonic() + runner.timeout
                 anchors[identity] = _load_anchor(role)
-                if model_choice == "qwen3":
+                if comparison:
+                    details = voice_sample_details(role, "qwen3")
+                    frozen = state["comparisonReferences"].get(role["id"])
+                    if details is None or frozen != {key: details[key] for key in
+                            ("identity", "referenceSha256", "sampleText")}:
+                        raise RuntimeError("对照参考声线已改变，请重新发起对照")
+                    if (anchors[identity] is None or not _qwen_voice(role, anchors[identity]) or
+                            _anchor_checksum(anchors[identity][0]) != frozen["referenceSha256"] or
+                            anchors[identity][1] != frozen["sampleText"]):
+                        raise RuntimeError("对照参考声线已改变，请重新发起对照")
+                if backend is not None:
+                    if native_clone or comparison:
+                        if not _qwen_voice(role, anchors[identity]):
+                            raise RuntimeError("请先在 Qwen3 中准备并确认当前人物的参考声线，再使用其他模型")
+                    else:
+                        anchors[identity] = backend.anchor(role, anchors[identity], temp, len(anchors))
+                        _qwen_sample(runner, ffmpeg, role, anchors[identity], temp, len(anchors))
+                elif model_choice == "qwen3":
                     if not _qwen_voice(role, anchors[identity]):
                         character = qwen_cast_role(role) or {
                             "sample": "我听见了。你慢慢说，我在这里听着。"}
@@ -910,29 +1123,64 @@ def render(state, kind, line_id, job_dir, progress):
                     anchors[identity] = _designed_anchor(runner, ffmpeg, binary, q8, role, temp, len(anchors))
             pcm = temp / "mix.pcm"
             with pcm.open("wb") as mix:
-                for index, (line, role, text, direction, last_part) in enumerate(cues):
+                for index, (line, role, text, direction, last_part, performance) in enumerate(cues):
                     runner.cue_deadline = time.monotonic() + runner.timeout
                     runner.report(index, "正在合成 %s · %s/%s" % (role.get("name", "角色"), index + 1, len(cues)))
                     identity, _ = _identity(role)
                     tempo, pause_scale = _prosody(direction) if clone_mode else (1.0, 1.0)
-                    pause = (_number(role.get("pause"), 280, 0, 2500) / 1000 * pause_scale) if last_part else 0.09
+                    pitch = 0.0
+                    if performance is not None:
+                        scene_tempo, pitch, scene_pause = scene_prosody.SETTINGS[performance["phase"]]
+                        if performance["phase"] != "plain":
+                            # Scene urgency must not multiply a generic "fast"
+                            # direction into excessive speed. Keep within 12%.
+                            tempo = max(0.90, min(1.12, scene_tempo + (tempo - 1) * 0.25))
+                            pause_scale = max(0.55, min(1.35, scene_pause * pause_scale))
+                    speed = _number(role.get("speed"), 1, 0.65, 1.6) * tempo
+                    effect, applied_pitch, pitch_method = _delivery_filter(speed, pitch, rubberband)
+                    pause = (_number(role.get("pause"), 280, 0, 2500) / 1000 * pause_scale) if last_part else 0.09 * pause_scale
                     start = mix.tell() / (SAMPLE_RATE * 2.0)
                     record = {"lineId": str(line), "roleId": role["id"], "text": text, "direction": direction,
                               "start": round(start, 3), "pauseOnly": not _has_speech(text)}
+                    if performance is not None:
+                        record.update(performance)
+                        record.update(pitchSemitones=applied_pitch, pitchMethod=pitch_method)
                     if not _has_speech(text):
+                        if performance is not None:
+                            record.update(phase="plain", tempo=1.0, pitchSemitones=0.0, pitchMethod="none")
                         pause = max(pause, 0.45 if any(mark in text for mark in "。！？…!?；;") else 0.2)
                     else:
                         anchor = anchors[identity]
                         cue_model = model_choice
                         cue_weights = weights[cue_model] if clone_mode else weights
-                        if clone_mode:
+                        if clone_mode and not native_clone and not comparison:
                             anchor, reference_style = _expressive_reference(identity, direction, anchor)
                             if reference_style:
                                 record["referenceStyle"] = reference_style
                         record["renderer"] = cue_model
                         take = _cache_dir().parent / "reviewed-takes" / (reviewed_key(role, text, direction, cue_model) + ".wav")
-                        reviewed = take.is_file()
-                        key = _cue_key(role, text, direction, cue_weights, anchor, cue_model)
+                        reviewed = take.is_file() and not comparison
+                        if reviewed and performance is not None and performance["delivery"] in ("auto", "plain"):
+                            performance = dict(performance, phase="plain")
+                            tempo, pause_scale = _prosody(direction)
+                            speed = _number(role.get("speed"), 1, 0.65, 1.6) * tempo
+                            effect, applied_pitch, pitch_method = _delivery_filter(speed, 0.0, rubberband)
+                            record.update(phase="plain", pitchSemitones=applied_pitch, pitchMethod=pitch_method)
+                            pause = (_number(role.get("pause"), 280, 0, 2500) / 1000 * pause_scale) if last_part else 0.09
+                        scope = dict(performance, tempo=round(speed, 5), pitchSemitones=applied_pitch,
+                                     pitchMethod=pitch_method) if performance is not None else None
+                        # Truly unchanged plain cues keep the v1.4 normalized
+                        # cache. New pacing words and every expressive phase
+                        # have a separate scope; returning to plain may safely
+                        # reuse the old unshifted audio after context changes.
+                        if (not native_clone and performance is not None and performance["phase"] == "plain" and
+                                not any(word in direction for word in ("略快", "稍快", "略提速"))):
+                            scope = None
+                        key = _cue_key(role, text, direction, cue_weights, anchor, cue_model, scope)
+                        if comparison:
+                            # A fresh comparison cannot replace a normal cue's
+                            # cached artifact or later masquerade as a retry.
+                            key = hashlib.sha256((key + str(job_dir.resolve())).encode("utf-8")).hexdigest()
                         if reviewed:
                             checksum = hashlib.sha256(take.read_bytes()).hexdigest()
                             key = hashlib.sha256((key + checksum).encode("ascii")).hexdigest()
@@ -942,10 +1190,16 @@ def render(state, kind, line_id, job_dir, progress):
                         processed = temp / ("%04d-mix.wav" % index)
                         cached_info = None
                         try:
+                            if comparison:
+                                raise ValueError("A/B takes require fresh inference")
                             cached_info = json.loads(metadata.read_text(encoding="utf-8"))
                             if cached_info["sha256"] != hashlib.sha256(cached.read_bytes()).hexdigest():
                                 raise ValueError("Cue checksum mismatch")
-                            if not cached_info["manualGainDb"] and abs(cached_info["integratedLufs"] - TARGET_LUFS) > .55:
+                            if (not math.isfinite(cached_info["integratedLufs"]) or not math.isfinite(cached_info["truePeakDbtp"])
+                                    or cached_info["truePeakDbtp"] > TRUE_PEAK_DBTP):
+                                raise ValueError("Cached cue needs a new peak check")
+                            if (not cached_info["manualGainDb"] and abs(cached_info["integratedLufs"] - TARGET_LUFS) > .55
+                                    and cached_info.get("loudnessBestEffort") is not True):
                                 raise ValueError("Cached cue needs a new level pass")
                             _wave_stats(cached)
                             shutil.copyfile(cached, processed)
@@ -956,8 +1210,14 @@ def render(state, kind, line_id, job_dir, progress):
                             raw = temp / ("%04d-raw.wav" % index)
                             if reviewed:
                                 shutil.copyfile(take, raw)
-                            elif source.is_file():
+                            elif source.is_file() and not comparison:
                                 shutil.copyfile(source, raw)
+                            elif backend is not None:
+                                if native_clone:
+                                    backend.generate(text, raw, role, cue_model, anchor, direction, temp,
+                                                     performance=performance)
+                                else:
+                                    backend.generate(text, raw, role, cue_model, anchor, direction, temp)
                             elif cue_model == "qwen3":
                                 if session is not None:
                                     session.close()
@@ -981,7 +1241,6 @@ def render(state, kind, line_id, job_dir, progress):
                                     anchors[identity] = _load_anchor(role) or anchors[identity]
                                 except OSError:
                                     pass
-                            speed = _number(role.get("speed"), 1, 0.65, 1.6) * tempo
                             gain = _number(role.get("gain"), 0, -18, 12)
                             mix_source = raw
                             if cue_model == "qwen3":
@@ -989,7 +1248,8 @@ def render(state, kind, line_id, job_dir, progress):
                                 mix_source = _qwen_trim_edges(raw, trimmed)
                                 if mix_source != raw:
                                     _wave_stats(mix_source)
-                            pre = "aformat=channel_layouts=mono,aresample=24000,atempo=%.5f,afade=t=in:d=0.006,areverse,afade=t=in:d=0.006,areverse" % speed
+                            pre = ("aformat=channel_layouts=mono,aresample=24000," + effect +
+                                   ",afade=t=in:d=0.006,areverse,afade=t=in:d=0.006,areverse")
                             # Pad only inputs below the EBU 400 ms integration
                             # window. This avoids undefined loudness on short words.
                             pre += ",apad=whole_dur=0.5"
@@ -1002,6 +1262,8 @@ def render(state, kind, line_id, job_dir, progress):
                                            "manualGainDb": gain, "tempo": round(speed, 5),
                                            "integratedLufs": actual["input_i"], "truePeakDbtp": actual["input_tp"],
                                            "sha256": hashlib.sha256(processed.read_bytes()).hexdigest()}
+                            if abs(actual["input_i"] - (TARGET_LUFS + gain)) > CUE_LU_TOLERANCE:
+                                cached_info["loudnessBestEffort"] = True
                             pending = cache / (key + "." + uuid.uuid4().hex + ".tmp")
                             try:
                                 shutil.copyfile(processed, pending)
@@ -1025,12 +1287,13 @@ def render(state, kind, line_id, job_dir, progress):
                         record["speechDuration"] = round(mix.tell() / (SAMPLE_RATE * 2.0) - start, 3)
                     if index == len(cues) - 1:
                         pause = min(pause, 0.25)
+                    record["pauseSeconds"] = round(pause, 5)
                     mix.write(b"\x00\x00" * int(SAMPLE_RATE * pause))
                     final_duration = mix.tell() / (SAMPLE_RATE * 2.0)
                     record["end"] = round(final_duration, 3)
                     qc.append(record)
-                    if final_duration > MAX_DURATION:
-                        raise ValueError("Rendered audio exceeds 120 minutes")
+                    if final_duration > max_duration:
+                        raise ValueError(f"单章音频超过 {max_duration // 60} 分钟，请拆分章节")
         finally:
             if session is not None:
                 session.close()
@@ -1040,7 +1303,7 @@ def render(state, kind, line_id, job_dir, progress):
         input_args = ["-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", pcm]
         has_speech = any(not record["pauseOnly"] for record in qc)
         measurement = _measure(runner, ffmpeg, input_args, temp, "chapter", timeout=600) if has_speech else None
-        manual_gain = any(_number(role.get("gain"), 0, -18, 12) != 0 for _, role, text, _, _ in cues if _has_speech(text))
+        manual_gain = any(_number(role.get("gain"), 0, -18, 12) != 0 for _, role, text, _, _, _ in cues if _has_speech(text))
         # A common gain preserves inter-role differences. When users chose dB
         # offsets keep their absolute offsets; otherwise align the complete mix.
         final_filters = ""
@@ -1097,6 +1360,12 @@ def render(state, kind, line_id, job_dir, progress):
         metrics = {"integratedLufs": output_measurement["input_i"], "truePeakDbtp": output_measurement["input_tp"],
                    "loudnessTargetLufs": TARGET_LUFS, "manualGainPreserved": manual_gain,
                    "cueCount": len(cues), "cacheHits": cache_hits, "model": model_choice}
+        if expressive:
+            metrics.update(prosodyVersion=scene_prosody.VERSION,
+                           expressiveCueCount=sum(record.get("phase", "plain") != "plain" for record in qc),
+                           deliveryPhases={phase: sum(record.get("phase") == phase for record in qc)
+                                           for phase in scene_prosody.SETTINGS},
+                           pitchProcessor="rubberband-formant-preserved" if rubberband else "sample-rate-bounded-fallback")
         if not has_speech:
             runner.run([ffmpeg, "-nostdin", "-v", "error", "-i", encoded, "-f", "null", "-"], 120)
         (job_dir / "qc.json").write_text(json.dumps({"measurements": metrics, "cues": qc}, ensure_ascii=False, indent=2), encoding="utf-8")

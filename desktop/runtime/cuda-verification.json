@@ -1,0 +1,22 @@
+{
+  "dll": "ggml-cuda.dll",
+  "dll_sha256": "8f0655a68dbc129c314178c847c523cc2b310a62315ec09c4a58cc6a80328c53",
+  "tool": "NVIDIA cuobjdump 13.0.85 Windows x64",
+  "tool_archive_url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cuobjdump/windows-x86_64/cuda_cuobjdump-windows-x86_64-13.0.85-archive.zip",
+  "tool_archive_sha256": "cddbc524dc229c708cc989e4ff2d636ba342c695e0f60c1026a1b5f76de4b77b",
+  "commands": [
+    "cuobjdump.exe --list-elf ggml-cuda.dll",
+    "cuobjdump.exe --list-ptx ggml-cuda.dll"
+  ],
+  "cubin_architectures": {
+    "86": 149,
+    "89": 149,
+    "120a": 149,
+    "121a": 149
+  },
+  "ptx_architectures": {
+    "75": 149,
+    "80": 149
+  },
+  "sm_86_present": true
+}

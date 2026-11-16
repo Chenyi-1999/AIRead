@@ -11,8 +11,11 @@ from xml.etree import ElementTree as ET
 import zipfile
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent))
-from book_import import Prose, decode
+if __package__:
+    from ..book_import import Prose, decode
+else:
+    sys.path.insert(0, str(HERE.parent))
+    from book_import import Prose, decode
 
 
 def directed(paragraphs):
@@ -70,9 +73,10 @@ def directed(paragraphs):
     return lines
 
 
-def build(path):
+def build(path, *, checked_208=None):
     roles = json.loads((HERE / "laoshiren_cast.json").read_text(encoding="utf-8"))
-    checked_208 = json.loads((HERE / "laoshiren_ch208.json").read_text(encoding="utf-8"))
+    if checked_208 is None:
+        checked_208 = json.loads((HERE / "laoshiren_ch208.json").read_text(encoding="utf-8"))
     chapters = []
     with zipfile.ZipFile(path) as book:
         container = ET.fromstring(book.read("META-INF/container.xml"))

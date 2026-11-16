@@ -15,6 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from studio.library import Book, segment
 from studio import engine, server
+from studio.tests.approved_cast import approve_cast
 from studio.server import APIError, Server, Studio
 
 
@@ -97,6 +98,7 @@ class LibraryTests(unittest.TestCase):
 
     def test_job_completing_after_switch_restores_current_preview(self):
         first = self.open("c1")
+        approve_cast(self.studio)
         ticket = self.studio.create_job({"kind": "chapter", "rev": first["rev"]})
         self.open("c2")
         self.studio.renderer = self.render
@@ -111,6 +113,7 @@ class LibraryTests(unittest.TestCase):
 
     def test_changed_chapter_exposes_old_job_as_historical_preview(self):
         first = self.open("c1")
+        approve_cast(self.studio)
         ticket = self.studio.create_job({"kind": "chapter", "rev": first["rev"]})
         first["lines"][0]["text"] = "新台词"
         self.studio.put_state(first)
@@ -126,6 +129,7 @@ class LibraryTests(unittest.TestCase):
 
     def test_render_in_flight_during_switch_keeps_immutable_source(self):
         first = self.open("c1")
+        approve_cast(self.studio)
         ticket = self.studio.create_job({"kind": "chapter", "rev": first["rev"]})
         started, release = threading.Event(), threading.Event()
         observed = []
@@ -174,6 +178,7 @@ class LibraryTests(unittest.TestCase):
                         raise TimeoutError("test recording lock was not released")
 
         first = self.open("c1")
+        approve_cast(self.studio)
         ticket = self.studio.create_job({"kind": "chapter", "rev": first["rev"]})
 
         def renderer(snapshot, kind, line_id, directory, progress):
@@ -209,6 +214,7 @@ class LibraryTests(unittest.TestCase):
                 current = self.studio.state()
                 self.assertEqual(current["lines"][0]["text"], "等待期间仍可保存。")
                 self.assertEqual(self.studio.jobs()["jobs"][0]["label"], "等待章节录制释放CPU")
+                approve_cast(self.studio)
                 queued = self.studio.create_job({"kind": "chapter", "rev": saved["rev"]})
                 self.assertEqual(next(job for job in self.studio.jobs()["jobs"]
                                       if job["id"] == queued["id"])["status"], "queued")
@@ -260,6 +266,7 @@ class LibraryTests(unittest.TestCase):
 
     def test_save_failure_rolls_back_without_replacing_job_references(self):
         first = self.open("c1")
+        approve_cast(self.studio)
         self.studio.create_job({"kind": "chapter", "rev": first["rev"]})
         job = self.studio.store["jobs"][0]
         before = copy.deepcopy(self.studio.store)
@@ -278,6 +285,7 @@ class LibraryTests(unittest.TestCase):
     def test_failed_stale_render_publication_preserves_previous_preview(self):
         first = self.open("c1")
         self.studio.renderer = self.render
+        approve_cast(self.studio)
         original = self.studio.create_job({"kind": "chapter", "rev": first["rev"]})
         self.studio._render(original["id"])
         previous_preview = copy.deepcopy(self.studio.state()["preview"])
@@ -313,6 +321,7 @@ class LibraryTests(unittest.TestCase):
         current["lines"] = [{"id": "line%d" % i, "text": "测试。", "role": "narrator", "direction": ""}
                             for i in range(275)]
         current = self.studio.put_state(current)
+        approve_cast(self.studio)
         ticket = self.studio.create_job({"kind": "chapter", "rev": current["rev"]})
         self.assertEqual(self.studio.jobs()["jobs"][0]["total"], 275)
         current["lines"][0]["text"] = "字" * 2401
@@ -346,6 +355,7 @@ class LibraryTests(unittest.TestCase):
 
     def test_cue_mapping_multiple_chunks_and_measured_metrics(self):
         current = self.open("c1")
+        approve_cast(self.studio)
         ticket = self.studio.create_job({"kind": "chapter", "rev": current["rev"]})
         with self.assertRaises(APIError) as caught:
             self.studio.cues(ticket["id"])
@@ -454,6 +464,7 @@ class LibraryTests(unittest.TestCase):
         opened = json.loads(response.read())
         self.assertEqual(opened["chapterId"], "c1")
         self.assertEqual(opened["roleSamples"], {"zhang": "/audio/voices/zhang.mp3"})
+        approve_cast(self.studio)
         ticket = self.studio.create_job({"kind": "chapter", "rev": opened["rev"]})
         self.studio.renderer = self.render
         self.studio._render(ticket["id"])
@@ -509,6 +520,7 @@ class LibraryTests(unittest.TestCase):
     def test_generated_filter_uses_available_chapter_audio_across_failed_retries(self):
         current = self.open("c1")
         self.studio.renderer = self.render
+        approve_cast(self.studio)
         line = self.studio.create_job({"kind": "line", "lineId": "first", "rev": current["rev"]})
         self.studio._render(line["id"])
         self.assertEqual(self.studio.library()["counts"], {"all": 2, "generated": 0, "ungenerated": 2})
@@ -530,6 +542,7 @@ class LibraryTests(unittest.TestCase):
     def test_historical_chapter_audio_marks_changed_content_and_legacy_hash(self):
         current = self.open("c1")
         self.studio.renderer = self.render
+        approve_cast(self.studio)
         ticket = self.studio.create_job({"kind": "chapter", "rev": current["rev"]})
         self.studio._render(ticket["id"])
         current["lines"][0]["text"] = "修改后的台词。"
@@ -561,6 +574,7 @@ class LibraryTests(unittest.TestCase):
     def test_all_chapter_views_choose_same_available_audio_and_cues(self):
         current = self.open("c1")
         self.studio.renderer = self.render
+        approve_cast(self.studio)
         first = self.studio.create_job({"kind": "chapter", "rev": current["rev"]})
         self.studio._render(first["id"])
         second = self.studio.create_job({"kind": "chapter", "rev": current["rev"]})
@@ -587,6 +601,7 @@ class LibraryTests(unittest.TestCase):
     def test_legacy_snapshot_detects_shared_cast_changes_across_chapters(self):
         current = self.open("c1")
         self.studio.renderer = self.render
+        approve_cast(self.studio)
         ticket = self.studio.create_job({"kind": "chapter", "rev": current["rev"]})
         self.studio._render(ticket["id"])
         self.studio.store["jobs"][-1].pop("contentHash")
@@ -607,6 +622,7 @@ class LibraryTests(unittest.TestCase):
     def test_paged_catalog_and_detail_only_fingerprint_returned_chapters(self):
         current = self.open("c1")
         self.studio.renderer = self.render
+        approve_cast(self.studio)
         ticket = self.studio.create_job({"kind": "chapter", "rev": current["rev"]})
         self.studio._render(ticket["id"])
         original = self.studio.store["jobs"][-1]
@@ -628,6 +644,10 @@ class LibraryTests(unittest.TestCase):
                 self.studio.chapter_detail("c1", {"limit": "1"})
                 self.assertEqual(read_chapter.call_count, 1)
                 self.assertEqual(read_chapter.call_args.args, ("c1",))
+        with patch.object(self.studio, "_read_chapter", side_effect=AssertionError("summary must not load manuscripts")):
+            summary = self.studio.library(summary=True)
+            self.assertEqual(summary["counts"], {"all": 24, "generated": 23, "ungenerated": 1})
+            self.assertEqual([row["id"] for row in summary["chapters"] if row["audioStatus"] == "ungenerated"], ["c2"])
 
     def test_numeric_chapter_search_prioritizes_book_chapter_number(self):
         self.studio.book.chapters = {
@@ -643,6 +663,18 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(self.studio.chapter_catalog({"q": "1"})["chapters"][0]["id"], "ls-0001")
         self.assertEqual(self.studio.chapter_catalog({"q": "3"})["chapters"][0]["id"], "ls-0002")
         self.assertEqual(self.studio.chapter_catalog({"q": "正文"})["chapters"][0]["id"], "ls-0208")
+
+    def test_imported_range_uses_printed_numbers_even_with_a_preface(self):
+        titles = ["前言", "第五十章", "第８０章 归途", "Chapter 390", "第二卷 第两百零八章"]
+        self.studio.book.chapters = {
+            f"ch-{index}": {"id": f"ch-{index}", "name": title, "text": "正文。"}
+            for index, title in enumerate(titles, 1)
+        }
+        self.studio.book.chapters["ch-1"]["text"] = "……"
+        rows = self.studio.library(summary=True)["chapters"]
+        self.assertEqual([row["chapterNumber"] for row in rows], [None, 50, 80, 390, 208])
+        self.assertEqual([row["hasSpeech"] for row in rows], [False, True, True, True, True])
+        self.assertEqual(self.studio.chapter_catalog({"q": "50"})["chapters"][0]["id"], "ch-2")
 
     def test_mobile_http_routes_queries_and_head(self):
         server = Server(("127.0.0.1", 0), self.studio)

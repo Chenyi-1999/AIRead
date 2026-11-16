@@ -100,8 +100,8 @@
   <div class="app-shell">
    <header class="topbar">
     <div class="breadcrumb">
-     工作台
-     <span>
+     <span id="breadcrumb-book">工作台</span>
+     <span aria-hidden="true">
       /
      </span>
      <strong id="view-label">
@@ -115,7 +115,7 @@
      <button class="button subtle" id="import-open">
       <span data-icon="upload">
       </span>
-      导入文本
+      导入本章文本
      </button>
      <button class="button" id="save-button">
       <span data-icon="check">
@@ -137,22 +137,12 @@
    <main id="workspace" tabindex="-1">
     <section class="page-heading">
      <div>
-      <p class="eyebrow">
-       有声书制作 / AUDIOBOOK
-      </p>
       <h1 id="page-title">
        章节剧本
       </h1>
       <p class="page-subtitle" id="page-subtitle">
-       编辑台词、分配说话人，逐句生成与回听。
+       选择章节后，可生成整章或逐句调整。
       </p>
-     </div>
-     <div class="chapter-badge">
-      <span data-icon="book">
-      </span>
-      <span id="heading-chapter">
-       当前章节
-      </span>
      </div>
     </section>
     <section aria-label="作品章节导航" class="chapter-navigation" id="chapter-navigation" hidden>
@@ -164,28 +154,41 @@
       <button class="button" id="catalog-open"><span data-icon="book"></span>章节目录</button>
      </div>
      <div class="library-progress" id="library-progress" aria-label="按配音状态查看章节"></div>
-     <span class="chapter-navigation-status" id="chapter-navigation-status" role="status">切换前自动保存当前编辑</span>
+     <span class="workbench-sr-only" id="chapter-navigation-status" role="status">切换前自动保存当前编辑</span>
     </section>
     <section class="view" id="script-view">
-     <section aria-labelledby="listen-title" class="listen-card">
-      <div aria-hidden="true" class="record-art">
-       <div class="record">
-        <span>
+     <div class="generation-bar">
+      <div class="generation-summary">
+       <span class="generation-icon" data-icon="wave">
+       </span>
+       <div>
+        <strong>
+         本章配音
+        </strong>
+        <span id="generate-summary">
+         逐句演绎 · 统一混音
         </span>
-       </div>
-       <div class="record-sleeve">
-        <span>
-         声间
-         <br/>
-         CHAPTER AUDIO
-        </span>
-        <i>
-        </i>
-        <small id="record-track">
-         CHAPTER / SIDE A
-        </small>
        </div>
       </div>
+      <div class="generation-actions">
+       <button class="button" id="review-chapter-voices" hidden>确认角色声线</button>
+       <label class="model-picker">
+        <span>
+         合成模型
+        </span>
+        <select aria-label="合成模型" aria-describedby="model-help" id="model-select">
+         <option value="">正在加载模型</option>
+        </select>
+       </label>
+       <button class="button primary" id="generate-chapter">
+        <span data-icon="wave">
+        </span>
+        生成本章
+       </button>
+      </div>
+     </div>
+     <p class="workbench-sr-only" id="model-help"></p>
+     <section aria-labelledby="listen-title" class="listen-card">
       <div class="listen-body">
        <div class="listen-label">
         <span class="tiny-dot">
@@ -253,8 +256,11 @@
         <span id="script-summary" role="status">
          正在载入章节内容…
         </span>
-        <span>
+        <span id="editor-meta-label">
          文字与演绎
+        </span>
+        <span id="delivery-note" hidden>
+         节奏只影响语速、停顿和音高，不会朗读选项名称
         </span>
        </div>
        <div class="script-lines" id="script-lines">
@@ -302,36 +308,7 @@
        </div>
       </aside>
      </div>
-     <div class="generation-bar">
-      <div class="generation-summary">
-       <span class="generation-icon" data-icon="wave">
-       </span>
-       <div>
-        <strong>
-         章节合成
-        </strong>
-        <span id="generate-summary">
-         逐句演绎 · 统一混音
-        </span>
-       </div>
-      </div>
-      <div class="generation-actions">
-       <label class="model-picker">
-        <span>
-         合成模型
-        </span>
-        <select aria-label="合成模型" id="model-select">
-         <option value="">正在加载模型</option>
-        </select>
-       </label>
-       <button class="button primary" id="generate-chapter">
-        <span data-icon="wave">
-        </span>
-        生成本章
-       </button>
-      </div>
-     </div>
-     <p class="model-help" id="model-help"></p>
+
     </section>
     <section class="view" hidden="" id="roles-view">
      <div class="section-toolbar standalone">
@@ -352,12 +329,7 @@
     <section class="view" hidden="" id="jobs-view">
      <div class="section-toolbar standalone">
       <div>
-       <h2>
-        生成记录
-       </h2>
-       <p class="muted">
-        查看生成进度，回听单句与整章音频。
-       </p>
+       <span id="jobs-book-label" class="muted">本书任务</span>
       </div>
       <button class="button" id="refresh-jobs">
        <span data-icon="refresh">
@@ -466,6 +438,23 @@
     <button class="button primary" id="import-apply">
      导入剧本
     </button>
+   </div>
+  </dialog>
+  <dialog class="modal voice-review-modal" id="voice-review-dialog" aria-labelledby="voice-review-title">
+   <form class="modal-header" method="dialog">
+    <h2 id="voice-review-title">确认角色声线</h2>
+    <button class="icon-button" aria-label="关闭声线试听"><span data-icon="close"></span></button>
+   </form>
+   <div class="modal-content">
+    <p class="voice-review-summary" id="voice-review-summary" role="status"></p>
+    <p class="help-text">可自由试听片段，也可一键确认。这里仅确认本次列出的角色，同一本书后续章节会沿用。若要调整音色，关闭后可在右侧修改人物设置。</p>
+    <div class="voice-review-list" id="voice-review-list"></div>
+    <p class="form-error" id="voice-review-error" role="alert" hidden></p>
+   </div>
+   <div class="modal-footer">
+    <button class="button" id="voice-review-prepare">生成待试听声线</button>
+    <button class="button" id="voice-review-confirm-all" hidden>确认已就绪声线</button>
+    <button class="button primary" id="voice-review-continue" disabled>完成</button>
    </div>
   </dialog>
   <dialog class="modal small-modal" id="confirm-dialog">

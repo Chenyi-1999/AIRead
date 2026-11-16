@@ -60,6 +60,41 @@ def ffmpeg_binary():
 
 
 class IdentityAndProtocolTests(unittest.TestCase):
+    def test_level_cue_selects_the_nearest_peak_safe_loudness_candidate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            raw, processed = root / "source.wav", root / "selected.wav"
+            tone(raw)
+            measurements = iter([(-18.9, -2.0), (-19.2, -4.0), (-18.3, -1.4), (-18.4, -1.8)])
+
+            class Runner:
+                threads = 1
+
+                def __init__(self):
+                    self.calls = 0
+
+                def run(self, args, *_unused, **_options):
+                    amplitude = (0.11, 0.08, 0.2, 0.09)[self.calls]
+                    self.calls += 1
+                    tone(args[-1], amplitude)
+
+            def measure(*_args, **_kwargs):
+                integrated_lufs, true_peak = next(measurements)
+                return {"input_i": integrated_lufs, "input_tp": true_peak}
+
+            runner = Runner()
+            with patch.object(engine, "_measure", side_effect=measure):
+                selected = engine._level_cue(
+                    runner, "ffmpeg", raw, processed, root, 0, "anull", {"input_i": -18.0}, 0)
+
+            self.assertGreaterEqual(runner.calls, 2)
+            self.assertAlmostEqual(selected["input_i"], -18.4)
+            self.assertEqual(selected["input_tp"], -1.8)
+            with wave.open(str(processed), "rb") as output:
+                samples = array.array("h", output.readframes(output.getnframes()))
+            self.assertGreater(max(map(abs, samples)), 2800)
+            self.assertLess(max(map(abs, samples)), 3200)
+
     def test_voice_identity_ignores_mixer_and_keeps_v1(self):
         role = {"id": "narrator", "name": "旁白", "voice": "温暖", "traits": "沉稳", "seed": 42, "gender": "male"}
         identity, profile = engine._identity(role)
@@ -323,6 +358,36 @@ class RenderIntegrationTests(unittest.TestCase):
         result = self.render("edited", edited)
         self.assertEqual(result["cacheHits"], 1)
         self.assertEqual(len(self.calls), 3)
+
+    def test_point_nine_lu_residual_keeps_rendering_and_verified_cache(self):
+        measure = engine._measure
+        attempts = []
+
+        def slightly_low(runner, ffmpeg, inputs, temp, name, *args, **kwargs):
+            actual = measure(runner, ffmpeg, inputs, temp, name, *args, **kwargs)
+            if name.startswith("cue-0-output-"):
+                attempts.append(name)
+                return dict(actual, input_i=-18.9)
+            return actual
+
+        with patch.object(engine, "_measure", side_effect=slightly_low):
+            first = self.render("point-nine-residual")
+        cues = self.qc("point-nine-residual")["cues"]
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertAlmostEqual(cues[0]["integratedLufs"], -18.9)
+        self.assertEqual([cue["lineId"] for cue in cues], ["one", "pause", "two"])
+        self.assertIn("这是第二句完整的台词。", self.calls)
+        self.assertLess(abs(first["integratedLufs"] + 18), 0.5)
+        self.assertLessEqual(first["truePeakDbtp"], engine.TRUE_PEAK_DBTP)
+        self.assertTrue((self.root / "point-nine-residual/audio.mp3").is_file())
+
+        generated = len(self.calls)
+        with patch.object(engine, "_measure", side_effect=slightly_low):
+            second = self.render("point-nine-cache")
+        self.assertEqual(len(self.calls), generated)
+        self.assertEqual(second["cacheHits"], 2)
+        self.assertLess(abs(second["integratedLufs"] + 18), 0.5)
+        self.assertLessEqual(second["truePeakDbtp"], engine.TRUE_PEAK_DBTP)
 
     def test_manual_db_adjustments_survive_normalization(self):
         state = copy.deepcopy(self.state)

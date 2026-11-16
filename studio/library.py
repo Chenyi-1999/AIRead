@@ -10,6 +10,8 @@ import re
 
 
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}\Z")
+MANIFEST_LIMIT = 64 * 1024 * 1024
+DESKTOP_MANIFEST_LIMIT = 128 * 1024 * 1024
 SPEECH = r"(?:解释道|回答道|回答|说道|问道|答道|喊道|叫道|笑道|叹道|低声道|感慨道|喝道|喝问|道|说|问|喊|答|曰|云)"
 ATTRIBUTION = re.compile(SPEECH + r"[：:,，]?\s*$")
 OBJECT = re.compile(r"(?:看向|望向|看着|盯着|面对|对着|对|向|朝|给|告诉)\s*$")
@@ -27,10 +29,10 @@ def fingerprint(state):
 
 
 class Book:
-    def __init__(self, path):
+    def __init__(self, path, *, max_bytes=MANIFEST_LIMIT):
         path = Path(path)
-        if path.stat().st_size > 64 * 1024 * 1024:
-            raise ValueError("Library manifest exceeds 64 MiB")
+        if path.stat().st_size > max_bytes:
+            raise ValueError(f"Library manifest exceeds {max_bytes // (1024 * 1024)} MiB")
         with path.open(encoding="utf-8-sig") as handle:
             value = json.load(handle)
         if not isinstance(value, dict) or not isinstance(value.get("id"), str) or not SAFE_ID.fullmatch(value["id"]):

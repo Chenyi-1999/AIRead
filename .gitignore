@@ -13,3 +13,5 @@ __pycache__/
 /studio/zipvoice/
 /studio/web/tests/artifacts/
 /studio/books/laoshiren_ch208.json
+/desktop/runtime/payload/
+/dist/

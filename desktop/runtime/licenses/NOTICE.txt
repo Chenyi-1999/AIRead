@@ -1,0 +1,31 @@
+AIRead native Windows inference distribution
+
+qwentts.cpp f1a6924789883bd92eeb59176793a94af55730b3
+https://github.com/ServeurpersoCom/qwentts.cpp
+MIT; copyright notices in qwentts-MIT.txt.
+Local modification: qwen-tts.exe manifest declares UTF-8 process ACP and
+longPathAware, retaining the upstream asInvoker execution level.
+
+GGML 0d403add5cb6329935290f02462e1072045aacd2
+https://github.com/ServeurpersoCom/ggml
+MIT; copyright notices in ggml-MIT.txt.
+
+NVIDIA cuBLAS 13.1.0.3 for Windows x86_64
+https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.0.2.json
+Distributed files: cublas64_13.dll, cublasLt64_13.dll.
+Terms and notices: NVIDIA-cuBLAS-LICENSE.txt.
+
+Microsoft Visual C++ 2022 CRT/OpenMP, 14.44.35112, Windows x64
+Distributed files: msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll,
+vcomp140.dll. App-local redistribution from the licensed Visual Studio
+Build Tools VC/Redist directory.
+https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/
+Terms: Microsoft-Visual-C-Runtime-License.txt.
+Redistributable code listing: Microsoft-VS2022-Redist.html
+(downloaded from https://aka.ms/vs/17/redist.txt).
+
+Qwen3-TTS models and audio tokenizer (downloaded separately)
+https://github.com/QwenLM/Qwen3-TTS
+Apache-2.0; Qwen3-TTS-Apache-2.0.txt.
+Converted GGUFs: https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF
+Domestic model source, revision and SHA-256 are in the desktop model manifest.

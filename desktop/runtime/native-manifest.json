@@ -1,0 +1,183 @@
+{
+  "qwentts_commit": "f1a6924789883bd92eeb59176793a94af55730b3",
+  "ggml_commit": "0d403add5cb6329935290f02462e1072045aacd2",
+  "qwen_assets": [
+    {
+      "name": "ggml-base.dll",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/ggml-base.dll",
+      "sha256": "cb0a20ddbf79bffdbd3684789260b6eb81cb95afb180112a11b44690685a4998"
+    },
+    {
+      "name": "ggml-cpu-alderlake.dll",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/ggml-cpu-alderlake.dll",
+      "sha256": "e83cf01ac422e9fa4d1ef7301a9e76e78c6e3330643cc0fb8857933f96011942"
+    },
+    {
+      "name": "ggml-cpu-cannonlake.dll",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/ggml-cpu-cannonlake.dll",
+      "sha256": "09f6a55fa52232d6f1caae95731a18283cb7365b6d0ac510a367f6de65f016e0"
+    },
+    {
+      "name": "ggml-cpu-cascadelake.dll",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/ggml-cpu-cascadelake.dll",
+      "sha256": "1af2219466446b57d24cb37225bf7202a10d0f440046d74b4cc1b342680f8bcc"
+    },
+    {
+      "name": "ggml-cpu-haswell.dll",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/ggml-cpu-haswell.dll",
+      "sha256": "ea624bc02ff5f89f742c881026914249fffab79a79179edd6df1ec116a189048"
+    },
+    {
+      "name": "ggml-cpu-icelake.dll",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/ggml-cpu-icelake.dll",
+      "sha256": "7a76776f500c5c0829c43ce50dfc777a7e0079e66d0b36d85f991432718f2922"
+    },
+    {
+      "name": "ggml-cpu-sandybridge.dll",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/ggml-cpu-sandybridge.dll",
+      "sha256": "e129997cb893cb341fe8bcc0dc6adaf2446d7c4dc590e5a30609fe1e7e83ad87"
+    },
+    {
+      "name": "ggml-cpu-skylakex.dll",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/ggml-cpu-skylakex.dll",
+      "sha256": "123f5e1a98a02a2cea9987fc60b391754dc8e1c7b82ffd8061d65b92b03cd564"
+    },
+    {
+      "name": "ggml-cpu-sse42.dll",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/ggml-cpu-sse42.dll",
+      "sha256": "72c45784a8b2bdc38c027f9ee334d8a73ec7127c3b0494734ba0b9f8de7485d9"
+    },
+    {
+      "name": "ggml-cpu-x64.dll",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/ggml-cpu-x64.dll",
+      "sha256": "132f56fcbe6f9a19308944750c4279353d006f6d2133d274bb5905787f856e39"
+    },
+    {
+      "name": "ggml-cuda.dll",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/ggml-cuda.dll",
+      "sha256": "8f0655a68dbc129c314178c847c523cc2b310a62315ec09c4a58cc6a80328c53"
+    },
+    {
+      "name": "ggml.dll",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/ggml.dll",
+      "sha256": "40daa43e0b42e4d4eec6c6f2fd5c0605bced5b084314aef89acc8301e9b8d1dd"
+    },
+    {
+      "name": "qwen-codec.exe",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/qwen-codec.exe",
+      "sha256": "973d41c007016520a7ea7095f3b83b7049203db26df1815eebab02ae96589fe4"
+    },
+    {
+      "name": "qwen-tts.exe",
+      "url": "https://www.serveurperso.com/temp/qwentts.cpp-win64/build/Release/qwen-tts.exe",
+      "sha256": "a50352b71643c807bfc0f10dbd177a36814efbcd38a829a083f8eac1b80dd37f"
+    }
+  ],
+  "cublas": {
+    "url": "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-13.1.0.3-archive.zip",
+    "sha256": "4ac4847bbe4f7709b244956fcfc32197a2954ee70b155cb67eebd9ee26f7e339"
+  },
+  "microsoft_redist": "Visual Studio 2022 14.44.35112 x64 app-local CRT and OpenMP",
+  "payload": [
+    {
+      "name": "cublas64_13.dll",
+      "size": 51561584,
+      "sha256": "6abcf26071ff69bb01346613f05abac085778efb8a7a9f91e23da478e3938562"
+    },
+    {
+      "name": "cublasLt64_13.dll",
+      "size": 480401520,
+      "sha256": "fdcaca4277a72f87607f9804bf845ea8bb77785c97abb74179bdab058028c046"
+    },
+    {
+      "name": "ggml-base.dll",
+      "size": 715264,
+      "sha256": "cb0a20ddbf79bffdbd3684789260b6eb81cb95afb180112a11b44690685a4998"
+    },
+    {
+      "name": "ggml-cpu-alderlake.dll",
+      "size": 993792,
+      "sha256": "e83cf01ac422e9fa4d1ef7301a9e76e78c6e3330643cc0fb8857933f96011942"
+    },
+    {
+      "name": "ggml-cpu-cannonlake.dll",
+      "size": 1036288,
+      "sha256": "09f6a55fa52232d6f1caae95731a18283cb7365b6d0ac510a367f6de65f016e0"
+    },
+    {
+      "name": "ggml-cpu-cascadelake.dll",
+      "size": 1049600,
+      "sha256": "1af2219466446b57d24cb37225bf7202a10d0f440046d74b4cc1b342680f8bcc"
+    },
+    {
+      "name": "ggml-cpu-haswell.dll",
+      "size": 994816,
+      "sha256": "ea624bc02ff5f89f742c881026914249fffab79a79179edd6df1ec116a189048"
+    },
+    {
+      "name": "ggml-cpu-icelake.dll",
+      "size": 1049600,
+      "sha256": "7a76776f500c5c0829c43ce50dfc777a7e0079e66d0b36d85f991432718f2922"
+    },
+    {
+      "name": "ggml-cpu-sandybridge.dll",
+      "size": 1034240,
+      "sha256": "e129997cb893cb341fe8bcc0dc6adaf2446d7c4dc590e5a30609fe1e7e83ad87"
+    },
+    {
+      "name": "ggml-cpu-skylakex.dll",
+      "size": 1036288,
+      "sha256": "123f5e1a98a02a2cea9987fc60b391754dc8e1c7b82ffd8061d65b92b03cd564"
+    },
+    {
+      "name": "ggml-cpu-sse42.dll",
+      "size": 871424,
+      "sha256": "72c45784a8b2bdc38c027f9ee334d8a73ec7127c3b0494734ba0b9f8de7485d9"
+    },
+    {
+      "name": "ggml-cpu-x64.dll",
+      "size": 876032,
+      "sha256": "132f56fcbe6f9a19308944750c4279353d006f6d2133d274bb5905787f856e39"
+    },
+    {
+      "name": "ggml-cuda.dll",
+      "size": 145992192,
+      "sha256": "8f0655a68dbc129c314178c847c523cc2b310a62315ec09c4a58cc6a80328c53"
+    },
+    {
+      "name": "ggml.dll",
+      "size": 61440,
+      "sha256": "40daa43e0b42e4d4eec6c6f2fd5c0605bced5b084314aef89acc8301e9b8d1dd"
+    },
+    {
+      "name": "msvcp140.dll",
+      "size": 557728,
+      "sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9"
+    },
+    {
+      "name": "qwen-codec.exe",
+      "size": 154624,
+      "sha256": "973d41c007016520a7ea7095f3b83b7049203db26df1815eebab02ae96589fe4"
+    },
+    {
+      "name": "qwen-tts.exe",
+      "size": 343552,
+      "sha256": "063a6c16692db00519e53e6a3b416d76e595980f8f020556ed295ca9f590c448"
+    },
+    {
+      "name": "vcomp140.dll",
+      "size": 193152,
+      "sha256": "55aba23cdcd6484fbb06f4155b8ca75adfce7a881f10afd0c49457165e677164"
+    },
+    {
+      "name": "vcruntime140.dll",
+      "size": 124544,
+      "sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066"
+    },
+    {
+      "name": "vcruntime140_1.dll",
+      "size": 49792,
+      "sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f"
+    }
+  ]
+}
