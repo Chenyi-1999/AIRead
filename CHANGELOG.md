@@ -302,3 +302,17 @@
 - Codex 主代理准备将桌面 1.6.0 发布至 Gitee。以已验收的 Windows 安装包和对应源码快照为基准提交 .gitignore、AGENTS.md、README.md、desktop、studio 及本日志。逐文件比对 105 个归档工作树文件，104 个完全相同，仅本日志追加了后续验收记录。另行制作中的台本技能和校读材料不属于该交付版本。
 - 复查本地安装包版本、大小 577685175 字节及 SHA-256 2e2a7f01b845bc10683ffe81d0ba24c8a297d8ec36c52a530075b14b7aaf97a9，匹配归档和实装报告。报告确认 731 章、66 份声线及三句对比数据；本次下载、原生引擎和试听专项回归 45 项，43 项通过，2 项跳过。使用原先验收通过的安装包，无需重新构建。
 - 初次发布采用 7-Zip 分卷，恢复所得 EXE 的 SHA-256 与原包一致。Git 提交、推送、标签与远端附件将在本条登记后执行，最终结果续记。没有远程服务部署。
+
+## 2026-11-16 23:01:42 Asia/Shanghai · 20261116-230142-AIREAD-PLOT-SCRIPT-FULLBOOK
+
+- Codex 主代理与 plot_beats、acting_arcs、editorial_evidence、continuity_notes、try_plot_skill 完成配音台本内容制作。以已确认的原全书 .airead（e46dca7ee61f3e728cd9df04fbdec33ae7783285b5e6f149af8b85c5b2cc8f6d）及用户 EPUB（a8186d2fb2e4aac107b51a9838b87f929bf3cc9d0d965207dfe42d4c78d099c0）为底本，逐章比对 EPUB 成员 SHA、章名及正文，兼容已登记的非朗读排版标签。全部 731 章、260214 句的原文、句号 ID、段落顺序保留，66 份参考 WAV、声线角色及转录逐项核对相同。
+- 工作区新增 skills/plot-audiobook-script/ 内的 SKILL.md、agents/openai.yaml、references/production.md、scripts/{prepare_source,make_script,plot_events,acting,test_acting,test_plot_events,test_production}.py；同内容装入本机 C:\Users\50578\.codex\skills\plot-audiobook-script。校读来源为 studio/books/editorial/{laoshiren_plot_review,laoshiren_plot_scenes,laoshiren_scene_boundaries,laoshiren_continuity}.json。制本工具支持原台本或从 TXT/EPUB 建底稿、独立校订事件边界、角色和每句指令、按证据建立人物变化及跨章照应，事件与音色独立。
+- 交付 dist/捞尸人-情节版全书台本/{全书情节版.airead,全书事件.csv,人物情绪变化.csv,跨章情节对照.csv,逐章台本与事件数据.zip,制作核验.json} 及 dist/捞尸人-全书情节版制作包.zip（含制本技能）。全书 10778 个连续不重叠事件片段、1014 条可追溯的人物变化、10 条校读跨章对照，35 章重点语义校读 106 句、13 个事件边界；35215 句朗读指令更新，51 句纠正实际声线归属。旧稿仍有 25838 句原标说话人待核，独立列表保留前后文。自动分段是可校订的提取结果，规则置信非统计概率。
+- 预检发现“别急”调侃被误当急令、通用声部串人、作者感言混情绪及少量明确的原稿声部错配，已针对性修正。首次跨章出稿因中文章名代替 ID 被校验拒绝，重新逐句核对原 ID、确认第57章是谭文彬对父亲说话，酱油瓶回忆处保留当章“秦叔”称谓，并把跨章原文预检前移。新增语义线索后曾有1项安慰句回归失败，修正判定优先级。最终35项专项回归全部通过，技能校验及安装版与工程源码逐文件比对通过。Luna 用独立2章14句原创 TXT 经提取、角色标注、编辑事件、再次制本导入；6件事范围与人物引用正确，同输入两次事件和人物 JSONL/CSV 一致。
+- 额外核验全书所有逐句、演员差异均对应授权范围内的校读条目，事件证据、数据与 ZIP 完整。使用工作室实际书库导入、切换9个章节比对指令和绑定、重启后末章恢复，配音作业数0。报告在 D:\A_GPT\AIRead-Desktop-QA\plot-scripts-20261116\final-audit.json。台本 SHA-256 e3062b73c1f1d1bb4f268f2b790ffa541f26be4eefc8abb9b4f1355bc5dae2de；整套制作包 SHA-256 af653a474466246355d24e8065e91e6a82106d94d529d8054ed9c1f060325e75。desktop/archive_release.py --plan 在 D:\A_GPT\GPT-BackUp\GPT-AIRead\2026-11 归档历史发布 225952 / 846f038a，ZIP SHA-256 9967e8ed3bfc4ce5e011992e84c2b95b88def017d76789ad6404b43b6b6cf62b，全局索引与归档内交付包、4份校读源均已校验。本次未更改工作室软件、下载权重或合成音频；本项台本工作未提交、推送或远程部署。
+
+## 2026-11-16 23:02:23 Asia/Shanghai · 20261116-230223-AIREAD-160-PUBLISHED-ASR
+
+- Codex 主代理完成桌面 1.6.0 发布与可复用 ASR 模型归档，续记 AIREAD-DESKTOP-160-PUBLISH。发布源码提交 50ead98d27c77d5b7828f76b4726d672bd73766c 和标签 v1.6.0 均已推送并核对。Gitee 正式发行版 https://gitee.com/star1999/airead/releases/tag/v1.6.0（ID 1316776），已公开读取到 7 个安装分卷、SHA256SUMS.txt 和 Windows安装说明.txt。9 件均从远端下载并比对 SHA-256，分卷完整性测试通过，恢复安装程序的 SHA-256 与原交付一致。首轮专项测试跳过的 2 项已用安装包所用 FFmpeg 9.0.2 补跑通过，所属原生模块的 11 项全部通过。未在真实 RTX 3060 Ti 上运行三个新增引擎的权重。
+- 将原 D:/A_GPT/AIRead-QA-20261111 的 SenseVoice int8、Paraformer small/large、Whisper small/medium 存入 D:/A_GPT/GPT-BackUp/共享语音转录模型/2026-11，独立 ZIP 后缀 2f8366db，SHA-256 1aa99f6f65300654f1b8fd82e1770fe1d0d6cec3413e175933ac7f09c067934a。包含 44 份权重、词表、来源及使用资料等，已核验成员、恢复样本、外部校验和及总索引。按清单移除旧 QA 的 12 个普通权重/词表文件，共 2,465,728,139 字节，复核均已移除。原验收报告、运行环境和恢复说明保存在旧 QA 目录；应用层重新加载推理未重测，历史脚本使用前须按说明恢复路径。C 盘项目无转录权重；桌面配音 TTS 模型不涉及本次迁移。
+- 受影响的项目文件为本日志，外部归档索引、ASR 恢复说明及验收记录已更新。附件校验记录位于 D:/A_GPT/AIRead-Desktop-QA/gitee-v1.6.0，ASR 管理记录为 D:/A_GPT/GPT-BackUp/管理记录/20261116-224402-ASR-SHARED-RELOCATE.json。本次发布目的地为 Gitee，未部署远程服务器。
