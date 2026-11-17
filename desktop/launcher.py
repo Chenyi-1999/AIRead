@@ -91,14 +91,15 @@ class DesktopHandler(Handler):
                          "/desktop/books/open", "/desktop/device")):
                     raise APIError(409, "请先暂停试听对比，并等待当前片段完成。")
                 if not path.startswith("/desktop/"):
-                    if (self.command == "POST" and path == "/api/voice-review/prepare"
-                            and not service.model_ready(work.studio.store["state"]["model"])):
-                        raise APIError(409, "请先在「本地模型」下载并校验配音模型。")
                     if self.command == "POST" and path == "/api/jobs":
                         self._origin()
                         args = self._payload()
                         if not isinstance(args, dict):
                             raise APIError(400, "参数格式不正确")
+                        if "generationModel" in args:
+                            model = work.studio.validate_generation_model(args["generationModel"])
+                            if model != "script" and not service.model_ready(model):
+                                raise APIError(409, "请先在「本地模型」下载并校验所选模型。")
                         if "modelOverride" in args and not service.model_ready(args["modelOverride"]):
                             raise APIError(409, "请先在「本地模型」下载并校验所选模型。")
                         return self._json(work.studio.create_job(args), 202)
@@ -139,7 +140,8 @@ class DesktopHandler(Handler):
                         if action in ("select", "start"):
                             options = dict(chapter_range=args.get("chapterRange"), role_ids=args.get("roleIds"),
                                            only_missing=args.get("onlyMissing", True), samples=args.get("samples"),
-                                           reference_ids=args.get("referenceIds"), model=args.get("model"))
+                                           reference_ids=args.get("referenceIds"), model=args.get("model"),
+                                           role_models=args.get("roleModels"))
                             if not isinstance(options["only_missing"], bool):
                                 raise APIError(400, "无效的补配选项。")
                             if action == "select":
@@ -159,7 +161,8 @@ class DesktopHandler(Handler):
                     if path == "/desktop/batch/recast":
                         if service.comparison.active or service.batch.active:
                             raise APIError(409, "请先停止已有试听或配音。")
-                        service.batch.recast(args.get("bookId"), args.get("roleIds"), args.get("chapterRange"))
+                        service.batch.recast(args.get("bookId"), args.get("roleIds"), args.get("chapterRange"),
+                                             generation_model=args.get("generationModel", "script"))
                         return self._json(service.status())
                     if path == "/desktop/storage/pick":
                         window = getattr(service, "window", None)
@@ -208,6 +211,8 @@ class DesktopHandler(Handler):
                     elif path == "/desktop/batch/start":
                         # Absence resumes the checkpoint; JSON null means all chapters.
                         selection = {"chapter_range": args["chapterRange"]} if "chapterRange" in args else {}
+                        if "generationModel" in args:
+                            selection["generation_model"] = args["generationModel"]
                         service.batch.start(args.get("bookId"), **selection)
                     elif path == "/desktop/batch/stop":
                         service.batch.stop(args.get("bookId"))

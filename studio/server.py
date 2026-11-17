@@ -426,6 +426,42 @@ class Studio:
             clean["roleBindings"] = bindings
         return clean
 
+    def validate_generation_model(self, model):
+        if (not self.desktop_mode or not isinstance(model, str)
+                or model not in ("script", "qwen3", *engine.NATIVE_CLONE_MODELS)):
+            raise APIError(422, "请选择按台本调度或有效的本地配音模型")
+        return model
+
+    def _with_generation_model(self, state, model, *, role_ids=None, chapter_id=None):
+        """Apply an explicit engine to a job snapshot, preserving its references."""
+        if model == "script":
+            return state
+        bindings = copy.deepcopy(state.get("roleBindings", {}))
+        if role_ids is None:
+            for binding in bindings.values():
+                binding["model"] = model
+            return dict(state, model=model, roleBindings=bindings)
+        selected = set(role_ids)
+        lines = [line for line in state["lines"] if line["role"] in selected]
+        self._require_confirmed_voices(state, chapter_id, lines)
+        scope = self._voice_scope(state, chapter_id)
+        speaking = {line["role"] for line in lines if engine._has_speech(line["text"])}
+        for role in state["roles"]:
+            role_id = role["id"]
+            if role_id not in speaking:
+                continue
+            if role_id in bindings:
+                bindings[role_id]["model"] = model
+                continue
+            details = self._voice_details(role, "qwen3")
+            if details is None:
+                raise APIError(409, "请先准备人物参考声线：" + role["name"])
+            token = self._voice_token(scope, role, "qwen3", details)
+            bindings[role_id] = {"model": model, "referenceSha256": details["referenceSha256"],
+                                 "referenceText": details.get("sampleText", ""),
+                                 "versionId": token, "generationApprovalToken": token}
+        return dict(state, roleBindings=bindings)
+
     @staticmethod
     def _voice_token(scope, role, model, details):
         identity, _ = engine._identity(role)
@@ -461,7 +497,9 @@ class Studio:
                     original = self._voice_details(role, "qwen3")
                     sha = original and original["referenceSha256"]
                     transcript = original and original["sampleText"]
-                if sha == binding["referenceSha256"] and binding.get("referenceText", transcript) == transcript:
+                approval = binding.get("generationApprovalToken")
+                if (sha == binding["referenceSha256"] and binding.get("referenceText", transcript) == transcript
+                        and (approval is None or approval in self.store["voiceApprovals"])):
                     row.update(status="confirmed", sampleToken=binding["versionId"])
                     if binding.get("jobId"):
                         row["sampleUrl"] = "/audio/" + binding["jobId"] + ".mp3"
@@ -557,7 +595,14 @@ class Studio:
                         if row["roleId"] in requested and row["status"] == "missing"]
             if not role_ids:
                 return {"id": None, "voiceReview": review}
+            # Desktop clone engines share exact Qwen/imported references. A
+            # missing reference is designed by Qwen, independent of the job's
+            # selected dialogue engine; existing references need no model load.
+            if self.desktop_mode:
+                state = dict(state, model="qwen3")
             if not any(model["id"] == state["model"] and model["available"] for model in self.models()):
+                if self.desktop_mode:
+                    raise APIError(422, "生成新人物参考声线需要 Qwen3，请先在「本地模型」安装并校验，或为角色导入参考音并采用")
                 raise APIError(422, "所选模型尚未安装")
             scope = self._voice_scope(state, chapter_id)
             for job in self.store["jobs"]:
@@ -700,10 +745,12 @@ class Studio:
             return None
         if state is None:
             state, _ = self._read_chapter(chapter_id)
+        elif self.desktop_mode and "model" in self.book.chapters[chapter_id]:
+            state = dict(state, model=self.book.chapters[chapter_id]["model"])
         snapshot = published.get("snapshot")
         if not isinstance(snapshot, dict):
             snapshot = {}
-        source_hash = published.get("contentHash")
+        source_hash = published.get("sourceContentHash", published.get("contentHash"))
         if not source_hash and snapshot:
             try:
                 source_hash = fingerprint(snapshot)
@@ -743,14 +790,17 @@ class Studio:
         library = self.store["library"]
         saved = library["chapters"].get(chapter_id)
         if saved:
-            return self._chapter_state(chapter_id), saved.get("unassignedQuotes", 0)
+            state = self._chapter_state(chapter_id)
+            if self.desktop_mode:
+                state["model"] = self.book.chapters[chapter_id].get("model", state["model"])
+            return state, saved.get("unassignedQuotes", 0)
         chapter = self.book.chapters[chapter_id]
         if "lines" in chapter:
             lines, unassigned = copy.deepcopy(chapter["lines"]), 0
         else:
             lines, unassigned = segment(chapter["text"], library["roles"], chapter_id)
         state = {"rev": self.store["state"]["rev"], "title": self.book.title,
-                 "chapter": chapter["name"], "model": self.store["state"]["model"] if self.desktop_mode else self.book.model or self.store["state"]["model"],
+                 "chapter": chapter["name"], "model": chapter.get("model", self.store["state"]["model"]) if self.desktop_mode else self.book.model or self.store["state"]["model"],
                  "roles": copy.deepcopy(library["roles"]), "lines": lines}
         return state, unassigned
 
@@ -970,6 +1020,11 @@ class Studio:
         revision = number(payload.get("rev"), "revision", 0, 2 ** 53 - 1, True)
         comparison = "modelOverride" in payload
         override = payload.get("modelOverride")
+        generation_model = payload.get("generationModel", "script")
+        if "generationModel" in payload:
+            self.validate_generation_model(generation_model)
+            if comparison:
+                raise APIError(400, "试听试配与正式生成须分别选择模型")
         if comparison and (not self.desktop_mode or payload["kind"] != "line" or
                            override not in ("qwen3", *engine.NATIVE_CLONE_MODELS)):
             raise APIError(400, "模型对照仅支持桌面版逐句生成及已支持的克隆模型")
@@ -985,10 +1040,15 @@ class Studio:
                     raise APIError(400, "Target chapters are only supported by desktop chapter batches")
                 state, unassigned = self._read_chapter(target_chapter_id)
                 state = validate_state(state, desktop_mode=self.desktop_mode)
+            elif self.desktop_mode and self.book is not None:
+                active_chapter = self.store["library"].get("activeChapterId")
+                if active_chapter and "model" in self.book.chapters[active_chapter]:
+                    state = dict(state, model=self.book.chapters[active_chapter]["model"])
             if comparison:
                 # Keep the full chapter in the immutable snapshot for identical
                 # beat/context planning, while never editing the active state.
                 state = dict(state, model=override)
+            source_state = state
             lines = state["lines"]
             line_id = payload.get("lineId")
             if payload["kind"] == "line":
@@ -1016,6 +1076,9 @@ class Studio:
                 references = self._comparison_references(state, lines) if comparison else None
             if not comparison:
                 state = self._with_cast(state)
+                source_cast = state
+                state = self._with_generation_model(state, generation_model,
+                    role_ids=recast_from[1] if recast_from is not None else None, chapter_id=chapter_id)
                 if recast_from is not None:
                     previous, recast_roles = recast_from
                     untouched = {line["role"] for line in lines} - set(recast_roles)
@@ -1026,7 +1089,19 @@ class Studio:
                     bindings = {key: value for key, value in previous.get("roleBindings", {}).items() if key in untouched}
                     bindings.update({key: value for key, value in state.get("roleBindings", {}).items() if key in recast_roles})
                     state = dict(state, roleBindings=bindings, model=previous["model"])
+                    previous_source = previous.get("generationSource", previous)
+                    source_bindings = {key: value for key, value in previous_source.get("roleBindings", {}).items()
+                                       if key in untouched}
+                    source_bindings.update({key: value for key, value in source_cast.get("roleBindings", {}).items()
+                                            if key in recast_roles})
+                    source_model = source_cast["model"]
+                    if untouched - previous_source.get("roleBindings", {}).keys():
+                        source_model = previous_source["model"]
+                    source_cast = dict(source_cast, model=source_model, roleBindings=source_bindings)
                 self._require_confirmed_voices(state, chapter_id, lines, voice_scope)
+                if generation_model != "script" or recast_from is not None:
+                    state = dict(state, generationSource={"model": source_cast["model"],
+                        "roleBindings": copy.deepcopy(source_cast.get("roleBindings", {}))})
             used_models = {state.get("roleBindings", {}).get(line["role"], {}).get("model", state["model"])
                            for line in lines if engine._has_speech(line["text"])}
             available = {row["id"] for row in self.models() if row["available"]}
@@ -1040,6 +1115,11 @@ class Studio:
                    "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                    "model": state["model"], "snapshot": copy.deepcopy(state),
                    "voiceScope": voice_scope}
+            if "generationModel" in payload:
+                job["generationModel"] = generation_model
+            if not comparison and (generation_model != "script" or recast_from is not None):
+                # An intentional engine override is not a manuscript edit.
+                job["sourceContentHash"] = fingerprint(source_cast)
             if comparison:
                 job["comparison"] = True
                 job["snapshot"]["comparisonReferences"] = references
@@ -1051,7 +1131,7 @@ class Studio:
                     # Only materialize the single chapter being queued. The
                     # existing completion path can publish it without selection.
                     library["chapters"][chapter_id] = {"state": {key: copy.deepcopy(value)
-                        for key, value in state.items() if key not in ("roles", "rev", "roleBindings", "comparisonReferences")},
+                        for key, value in source_state.items() if key not in ("roles", "rev", "roleBindings", "comparisonReferences")},
                         "preview": None, "unassignedQuotes": unassigned}
                     prepared = True
             if payload["kind"] == "line":
@@ -1222,7 +1302,8 @@ class Studio:
                     # A chapter switch changes the global revision, not content.
                     # Older renders remain accessible in jobs but cannot replace
                     # a current chapter preview after manuscript/cast edits.
-                    if self._publication_stale(self._with_cast(self._chapter_state(job["chapterId"])), job["contentHash"], snapshot) is False:
+                    if self._publication_stale(self._with_cast(self._read_chapter(job["chapterId"])[0]),
+                                               job.get("sourceContentHash", job["contentHash"]), snapshot) is False:
                         preview["contentHash"] = job["contentHash"]
                         chapter_record["preview"] = copy.deepcopy(preview)
                         if library["activeChapterId"] == job["chapterId"]:

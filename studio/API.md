@@ -13,6 +13,24 @@
 | `GET /api/jobs` | 通过返回的任务 ID 追踪排队、进度及错误。状态为 `done` 时，使用任务的 `url` 播放或下载 MP3 |
 | `GET /api/jobs/<id>/cues` | 取得完成章节的逐句时间，用同一份 MP3 跳到某句回听。角色独立样音地址见当前状态的 `roleSamples` |
 
+## Windows 桌面端的模型选择
+
+桌面端的连续配音接口 `POST /desktop/batch/start` 接收 `bookId`、`chapterRange` 和 `generationModel`。起止章节使用当前作品目录中实际的章节 ID，范围包含首尾。示例中的两个 ID 需替换为目录查询结果。
+
+```json
+{"bookId":"当前作品ID","chapterRange":{"startChapterId":"ch-20","endChapterId":"ch-30"},"generationModel":"cosyvoice3"}
+```
+
+`generationModel` 可选 `script`、`qwen3`、`indextts2`、`indextts25`、`cosyvoice3` 或 `voxcpm1`。`script` 使用角色已采用的模型，其余角色沿用各章节台本模型。指定引擎会覆盖该次生成中所有角色的模型，继续使用各人的参考音。省略范围和模型可继续上次任务，传 `chapterRange: null` 表示整本书。普通范围任务跳过已有成品。桌面端正式逐句和单章任务 `POST /api/jobs` 也支持 `generationModel`。
+
+在 `.airead` v1 包中，可选的 `book.chapters[].model` 字段指定该章的合成模型，例如 `"model": "cosyvoice3"`。支持上述五种引擎 ID。采用了模型的角色优先使用自己的模型。没有设置章节模型的台本继续沿用作品默认模型。
+
+角色候选通过 `POST /desktop/voice-cast/select` 查询，通过 `POST /desktop/voice-cast/start` 生成。`model` 设置批量默认值，可选的 `roleModels` 对象按角色 ID 指定例外。`roleIds` 只传一个 ID 即可单独试配。采用候选时向 `POST /desktop/voice-cast/adopt` 提交本书的 `candidateIds`。
+
+```json
+{"bookId":"当前作品ID","roleIds":["narrator","hero"],"model":"cosyvoice3","roleModels":{"hero":"indextts25"},"onlyMissing":false}
+```
+
 ## 小程序与独立客户端读取接口
 
 在工作室成员输入访问码后，小程序可通过 HTTPS 向 `POST /login` 发送 JSON。浏览器表单登录继续返回会话 Cookie。JSON 登录签发有效期一小时的只读 Bearer 令牌，示例如下。

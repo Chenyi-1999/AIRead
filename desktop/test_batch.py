@@ -127,6 +127,181 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(self.studio.chapter_detail("c2", {})["chapter"]["preview"]["jobId"], job["id"])
         self.assertFalse(self.studio.chapter_detail("c2", {})["chapter"]["preview"]["stale"])
 
+    def test_selected_generation_model_is_snapshot_only_and_survives_resume(self):
+        self.model_patch.stop()
+        self.model_patch = patch.object(self.studio, "models", return_value=[
+            {"id": model, "available": True} for model in ("qwen3", "cosyvoice3")])
+        self.model_patch.start()
+        selection = {"startChapterId": "c2", "endChapterId": "c3"}
+        self.fail_chapter = "第二章"
+        self.batch.start(self.key, selection, generation_model="cosyvoice3")
+        self.assertEqual(self.wait_batch()["phase"], "paused")
+        self.assertEqual(self.batch.status()["generationModel"], "cosyvoice3")
+        self.fail_chapter = None
+        self.batch = DesktopBatch(self.work, self.models)
+        self.batch.start(self.key)
+        self.assertEqual(self.wait_batch()["phase"], "done")
+        self.assertTrue(all(state["model"] == "cosyvoice3" for state in self.calls))
+        self.assertEqual(self.studio.store["state"]["model"], "qwen3")
+        self.assertEqual(self.studio._read_chapter("c2")[0]["model"], "qwen3")
+        self.assertTrue(all(job["generationModel"] == "cosyvoice3" for job in self.studio.store["jobs"]))
+        self.assertFalse(self.studio.chapter_detail("c2", {})["chapter"]["preview"]["stale"])
+        current = self.studio.state()
+        current["lines"][0]["text"] = "第三章修改后的台词。"
+        self.studio.put_state(current)
+        self.assertTrue(self.studio.chapter_detail("c3", {})["chapter"]["preview"]["stale"])
+
+    def test_generation_model_rejects_invalid_unready_and_active_change(self):
+        for model in (None, {}, "unknown"):
+            with self.assertRaises(APIError):
+                self.batch.start(self.key, generation_model=model)
+        self.batch.model_ready = lambda model: model == "qwen3"
+        with self.assertRaises(APIError):
+            self.batch.start(self.key, generation_model="cosyvoice3")
+        self.block_chapter = "第二章"
+        self.batch.start(self.key, {"startChapterId": "c2", "endChapterId": "c3"}, generation_model="qwen3")
+        self.assertTrue(self.entered.wait(5))
+        with self.assertRaises(APIError) as error:
+            self.batch.start(self.key, generation_model="script")
+        self.assertEqual(error.exception.status, 409)
+        self.release.set()
+        self.assertEqual(self.wait_batch()["phase"], "done")
+
+    def test_generation_model_cannot_be_combined_with_comparison(self):
+        with self.assertRaises(APIError):
+            self.studio.create_job({"kind": "line", "lineId": self.studio.store["state"]["lines"][0]["id"],
+                "rev": self.studio.store["state"]["rev"], "modelOverride": "qwen3", "generationModel": "qwen3"})
+        self.assertFalse(self.studio.store["jobs"])
+
+    def test_script_model_readiness_uses_speaking_role_engines(self):
+        details = self.studio._voice_details(self.role, "qwen3")
+        binding = {"model": "cosyvoice3", "referenceSha256": details["referenceSha256"], "versionId": "adopted"}
+        self.batch.model_ready = lambda model: model == "cosyvoice3"
+        self.model_patch.stop()
+        self.model_patch = patch.object(self.studio, "models", return_value=[{"id": "cosyvoice3", "available": True}])
+        self.model_patch.start()
+        with patch.object(self.studio, "_cast_for", return_value={"narrator": binding}):
+            self.batch.start(self.key, {"startChapterId": "c2", "endChapterId": "c2"}, generation_model="script")
+            self.assertEqual(self.wait_batch()["phase"], "done")
+        self.assertEqual(self.calls[0]["roleBindings"]["narrator"]["model"], "cosyvoice3")
+        self.assertEqual(self.studio.store["state"]["model"], "qwen3")
+
+    def test_script_readiness_checks_unbound_speakers_even_when_other_roles_are_bound(self):
+        current = self.studio.state()
+        second = dict(self.role, id="second", name="另一角色")
+        current["roles"].append(second)
+        current["lines"].append({"id": "second-line", "role": "second", "text": "另一角色的台词。", "direction": ""})
+        self.studio.put_state(current)
+        self.batch.model_ready = lambda model: model == "cosyvoice3"
+        with patch.object(self.studio, "_cast_for", return_value={"narrator": {"model": "cosyvoice3"}}):
+            with self.assertRaises(APIError):
+                self.batch.start(self.key, {"startChapterId": "c3", "endChapterId": "c3"}, generation_model="script")
+        self.assertFalse(self.batch.active)
+        self.assertFalse(self.studio.store["jobs"])
+
+    def test_desktop_voice_preparation_reuses_imported_reference_without_qwen_model(self):
+        self.studio.store["state"]["model"] = "cosyvoice3"
+        self.model_patch.stop()
+        self.model_patch = patch.object(self.studio, "models", return_value=[{"id": "cosyvoice3", "available": True}])
+        self.model_patch.start()
+        result = self.studio.prepare_voices({"rev": self.studio.store["state"]["rev"]})
+        self.assertIsNone(result["id"])
+        self.assertEqual(result["voiceReview"]["pendingCount"], 0)
+        self.assertFalse(self.studio.store["jobs"])
+
+    def test_desktop_missing_voice_uses_qwen_designer_for_native_dialogue_model(self):
+        current = self.studio.state()
+        current["model"] = "cosyvoice3"
+        current["roles"][0]["voice"] = "尚未建立参考音的新声线"
+        self.studio.put_state(current)
+        request = {"rev": self.studio.store["state"]["rev"]}
+        self.model_patch.stop()
+        self.model_patch = patch.object(self.studio, "models", return_value=[{"id": "cosyvoice3", "available": True}])
+        self.model_patch.start()
+        with self.assertRaises(APIError) as error:
+            self.studio.prepare_voices(request)
+        self.assertIn("Qwen3", str(error.exception))
+        self.model_patch.stop()
+        self.model_patch = patch.object(self.studio, "models", return_value=[{"id": "qwen3", "available": True}])
+        self.model_patch.start()
+        with patch.object(self.studio.queue, "put"):
+            ticket = self.studio.prepare_voices(request)
+        job = next(job for job in self.studio.store["jobs"] if job["id"] == ticket["id"])
+        self.addCleanup(job.update, status="failed")
+        self.assertEqual(job["kind"], "voices")
+        self.assertEqual(job["snapshot"]["model"], "qwen3")
+        self.assertEqual(self.studio.store["state"]["model"], "cosyvoice3")
+
+    def test_recast_after_forced_chapter_model_preserves_source_identity(self):
+        self.model_patch.stop()
+        self.model_patch = patch.object(self.studio, "models", return_value=[
+            {"id": model, "available": True} for model in ("qwen3", "cosyvoice3", "indextts25")])
+        self.model_patch.start()
+        self.batch.model_ready = lambda model: True
+        ticket = self.studio.create_job({"kind": "chapter", "rev": self.studio.store["state"]["rev"],
+                                        "generationModel": "cosyvoice3"}, target_chapter_id="c1")
+        self.studio.queue.join()
+        self.batch.recast(self.key, ["narrator"], {"startChapterId": "c1", "endChapterId": "c1"},
+                          generation_model="indextts25")
+        self.assertEqual(self.wait_batch()["phase"], "done")
+        current = self.studio.store["jobs"][-1]
+        self.assertNotEqual(current["id"], ticket["id"])
+        self.assertEqual(current["snapshot"]["model"], "cosyvoice3")
+        self.assertEqual(current["snapshot"]["generationSource"]["model"], "qwen3")
+        self.assertFalse(self.studio.chapter_detail("c1", {})["chapter"]["preview"]["stale"])
+
+    def test_explicit_generation_model_starts_normal_batch_after_failed_recast(self):
+        self.publish("c1")
+        self.fail_chapter = "第一章"
+        self.model_patch.stop()
+        self.model_patch = patch.object(self.studio, "models", return_value=[
+            {"id": model, "available": True} for model in ("qwen3", "cosyvoice3")])
+        self.model_patch.start()
+        self.batch.model_ready = lambda model: True
+        self.batch.recast(self.key, ["narrator"], {"startChapterId": "c1", "endChapterId": "c1"},
+                          generation_model="cosyvoice3")
+        self.assertEqual(self.wait_batch()["phase"], "paused")
+        before = len(self.studio.store["jobs"])
+        self.batch.start(self.key, generation_model="qwen3")
+        current = self.wait_batch()
+        self.assertEqual(current["phase"], "done")
+        self.assertEqual(current["recastRoleIds"], [])
+        self.assertEqual(current["skippedGenerated"], 1)
+        self.assertEqual(len(self.studio.store["jobs"]), before)
+
+    def test_partial_recast_after_full_override_keeps_unselected_source_bindings(self):
+        current = self.open("c1")
+        current["roles"].append(dict(self.role, id="second", name="另一角色"))
+        current["lines"].append({"id": "second-line", "role": "second", "text": "另一角色的台词。", "direction": ""})
+        self.studio.put_state(current)
+        approve_cast(self.studio)
+        self.model_patch.stop()
+        self.model_patch = patch.object(self.studio, "models", return_value=[
+            {"id": model, "available": True} for model in ("qwen3", "cosyvoice3", "indextts25", "voxcpm1")])
+        self.model_patch.start()
+        self.batch.model_ready = lambda model: True
+        self.studio.create_job({"kind": "chapter", "rev": self.studio.store["state"]["rev"],
+                               "generationModel": "cosyvoice3"})
+        self.studio.queue.join()
+        self.batch.recast(self.key, ["narrator"], {"startChapterId": "c1", "endChapterId": "c1"},
+                          generation_model="indextts25")
+        self.assertEqual(self.wait_batch()["phase"], "done")
+        job = self.studio.store["jobs"][-1]
+        self.assertEqual(job["snapshot"]["model"], "cosyvoice3")
+        self.assertEqual(job["snapshot"]["roleBindings"]["narrator"]["model"], "indextts25")
+        self.assertNotIn("second", job["snapshot"]["roleBindings"])
+        self.assertEqual(job["snapshot"]["generationSource"]["roleBindings"], {})
+        self.assertFalse(self.studio.chapter_detail("c1", {})["chapter"]["preview"]["stale"])
+        with patch.object(self.studio, "_cast_for", return_value={"second": {"model": "voxcpm1"}}):
+            self.assertTrue(self.studio.chapter_detail("c1", {})["chapter"]["preview"]["stale"])
+        current = self.studio.state()
+        current["model"] = "voxcpm1"
+        self.studio.put_state(current)
+        self.batch.recast(self.key, ["narrator"], {"startChapterId": "c1", "endChapterId": "c1"},
+                          generation_model="cosyvoice3")
+        self.assertEqual(self.wait_batch()["phase"], "done")
+        self.assertTrue(self.studio.chapter_detail("c1", {})["chapter"]["preview"]["stale"])
+
     def test_unprepared_target_is_published_and_persisted_without_editor_switch(self):
         self.assertNotIn("c2", self.studio.store["library"]["chapters"])
         current_id = self.studio.store["library"]["activeChapterId"]
@@ -715,6 +890,18 @@ class DesktopBookScopeTests(unittest.TestCase):
                     self.assertEqual(status, 200)
                     start.assert_called_once_with("draft", chapter_range=value)
                     start.reset_mock()
+
+    def test_generation_model_transport_for_new_batch_and_recast(self):
+        selection = {"startChapterId": "ch-20", "endChapterId": "ch-30"}
+        payload = {"bookId": "draft", "chapterRange": selection, "generationModel": "cosyvoice3"}
+        with patch.object(self.service.batch, "start") as start:
+            status, _ = self.request("POST", "/desktop/batch/start", payload, "draft")
+            self.assertEqual(status, 200)
+            start.assert_called_once_with("draft", chapter_range=selection, generation_model="cosyvoice3")
+        with patch.object(self.service.batch, "recast") as recast:
+            status, _ = self.request("POST", "/desktop/batch/recast", dict(payload, roleIds=["hero"]), "draft")
+            self.assertEqual(status, 200)
+            recast.assert_called_once_with("draft", ["hero"], selection, generation_model="cosyvoice3")
 
     def test_invalid_range_http_does_not_enqueue_or_create_checkpoint(self):
         self.work.import_book("第一章\n一段台词。\n第二章\n另一段台词。".encode("utf-8"), "范围测试.txt")

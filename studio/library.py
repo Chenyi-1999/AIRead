@@ -12,6 +12,7 @@ import re
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}\Z")
 MANIFEST_LIMIT = 64 * 1024 * 1024
 DESKTOP_MANIFEST_LIMIT = 128 * 1024 * 1024
+DESKTOP_CHAPTER_MODELS = ("qwen3", "indextts2", "indextts25", "cosyvoice3", "voxcpm1")
 SPEECH = r"(?:解释道|回答道|回答|说道|问道|答道|喊道|叫道|笑道|叹道|低声道|感慨道|喝道|喝问|道|说|问|喊|答|曰|云)"
 ATTRIBUTION = re.compile(SPEECH + r"[：:,，]?\s*$")
 OBJECT = re.compile(r"(?:看向|望向|看着|盯着|面对|对着|对|向|朝|给|告诉)\s*$")
@@ -64,6 +65,8 @@ class Book:
                 raise ValueError("Invalid library chapter text")
             if "lines" in chapter and not isinstance(chapter["lines"], list):
                 raise ValueError("Invalid directed chapter lines")
+            if "model" in chapter and chapter["model"] not in DESKTOP_CHAPTER_MODELS:
+                raise ValueError("Invalid chapter model")
             self.chapters[chapter_id] = chapter
 
 

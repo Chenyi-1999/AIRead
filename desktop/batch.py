@@ -18,6 +18,7 @@ from desktop.workspace import write_json
 
 
 _RANGE_UNSET = object()
+_MODEL_UNSET = object()
 
 
 class DesktopBatch:
@@ -38,6 +39,7 @@ class DesktopBatch:
     def _empty():
         return {"phase": "idle", "active": False, "bookId": "", "total": 0, "processed": 0,
                 "recastRoleIds": [],
+                "generationModel": "script",
                 "chapterRange": None, "rangeTitle": "全书", "rangeRecoveryRequired": False,
                 "completed": 0, "skippedGenerated": 0, "skippedEmpty": 0,
                 "currentChapterId": "", "currentChapter": "", "currentJobId": "",
@@ -159,7 +161,7 @@ class DesktopBatch:
             title += " 至 " + studio.book.chapters[end]["name"]
         return {"startChapterId": start, "endChapterId": end}, chapters[first:last + 1], title
 
-    def recast(self, book_id, role_ids, chapter_range):
+    def recast(self, book_id, role_ids, chapter_range, *, generation_model="script"):
         with self.workspace.lock:
             self._check_book(book_id)
             studio = self.workspace.studio
@@ -167,9 +169,32 @@ class DesktopBatch:
             if (not isinstance(role_ids, list) or not role_ids or
                     any(not isinstance(role, str) or role not in ids for role in role_ids)):
                 raise APIError(422, "请勾选要重配的本书人物。")
-            return self.start(book_id, chapter_range, recast_roles=list(dict.fromkeys(role_ids)))
+            return self.start(book_id, chapter_range, recast_roles=list(dict.fromkeys(role_ids)),
+                              generation_model=generation_model)
 
-    def start(self, book_id=None, chapter_range=_RANGE_UNSET, *, recast_roles=None):
+    def _require_models(self, studio, state, generation_model, *, recast_roles=None, previous=None):
+        """Check the engines this chapter will use, including retained speakers."""
+        from studio.engine import _has_speech
+        bindings = studio._cast_for(state["lines"])
+        fallback = state["model"]
+        if recast_roles:
+            selected = set(recast_roles)
+            retained = {role: binding for role, binding in previous.get("roleBindings", {}).items()
+                        if role not in selected}
+            retained.update({role: binding for role, binding in bindings.items() if role in selected})
+            bindings, fallback = retained, previous["model"]
+        required = set()
+        for line in state["lines"]:
+            if not _has_speech(line["text"]):
+                continue
+            model = bindings.get(line["role"], {}).get("model", fallback)
+            if generation_model != "script" and (not recast_roles or line["role"] in recast_roles):
+                model = generation_model
+            required.add(model)
+        if any(not self.model_ready(model) for model in required):
+            raise APIError(409, "本章所需模型缺失或校验已失效，请在「本地模型」检查后继续")
+
+    def start(self, book_id=None, chapter_range=_RANGE_UNSET, *, recast_roles=None, generation_model=_MODEL_UNSET):
         with self.workspace.lock:
             self._check_book(book_id)
             self._select_record()
@@ -178,18 +203,18 @@ class DesktopBatch:
                 raise APIError(409, "请先导入整本书稿，再连续生成章节")
             if chapter_range is _RANGE_UNSET and self._state["rangeRecoveryRequired"]:
                 raise APIError(422, self._state["error"])
-            if chapter_range is _RANGE_UNSET and recast_roles is None and self._state["phase"] in ("stopped", "paused", "voiceReview"):
+            if (chapter_range is _RANGE_UNSET and generation_model is _MODEL_UNSET and recast_roles is None
+                    and self._state["phase"] in ("stopped", "paused", "voiceReview")):
                 recast_roles = self._state.get("recastRoleIds") or None
             with studio.lock:
                 requested = self._state["chapterRange"] if chapter_range is _RANGE_UNSET else chapter_range
                 selected_range, chapters, range_title = self._resolve_range(studio, requested)
+                selected_model = studio.validate_generation_model(
+                    self._state["generationModel"] if generation_model is _MODEL_UNSET else generation_model)
             if self.active:
-                if selected_range != self._state["chapterRange"]:
-                    raise APIError(409, "当前正在连续配音，请先停止后再更改章节范围")
+                if selected_range != self._state["chapterRange"] or selected_model != self._state["generationModel"]:
+                    raise APIError(409, "当前正在连续配音，请先停止后再更改章节范围或生成模型")
                 return self.status()
-            if not self.model_ready(studio.store["state"]["model"]) and not studio._cast_for(
-                    [{"role": role["id"]} for role in studio.store["state"]["roles"]]):
-                raise APIError(409, "请先下载并校验本地模型")
             self.workspace.require_idle()
             with studio.lock:
                 if studio.closed:
@@ -197,15 +222,15 @@ class DesktopBatch:
                 # One O(chapters + jobs) index per manual run, not per chapter or poll.
                 _, published = studio._chapter_jobs()
                 if recast_roles:
-                    from desktop.voice_cast import role_bindings
-                    adopted = role_bindings(studio.data_dir)
                     def needs_recast(chapter):
                         if chapter not in published:
                             return False
                         previous = published[chapter].get("snapshot", {})
                         state, _ = studio._read_chapter(chapter)
+                        current = studio._with_generation_model(studio._with_cast(state), selected_model,
+                            role_ids=recast_roles, chapter_id=chapter)
                         speaking = {line["role"] for line in state["lines"]}
-                        return any(role in speaking and adopted.get(role) != previous.get("roleBindings", {}).get(role)
+                        return any(role in speaking and current.get("roleBindings", {}).get(role) != previous.get("roleBindings", {}).get(role)
                                    for role in recast_roles)
                     chapters = tuple(ch for ch in chapters if needs_recast(ch))
                     if not chapters:
@@ -213,11 +238,16 @@ class DesktopBatch:
                 self._cache_overview(studio, published)
                 next_id = next((chapter_id for chapter_id in chapters if (recast_roles or chapter_id not in published)
                                 and studio.chapter_has_speech(chapter_id)), "")
+                if next_id:
+                    state, _ = studio._read_chapter(next_id)
+                    self._require_models(studio, state, selected_model, recast_roles=recast_roles,
+                        previous=published[next_id]["snapshot"] if recast_roles else None)
             self._studio, self._job = studio, None
             previous = self._state
             self._state = self._empty()
             self._state.update(phase="running", active=True, bookId=self.workspace.config["active"], total=len(chapters),
                                recastRoleIds=recast_roles or [],
+                               generationModel=selected_model,
                                chapterRange=selected_range, rangeTitle=range_title,
                                nextChapterId=next_id, nextChapter=studio.book.chapters[next_id]["name"] if next_id else "")
             try:
@@ -281,12 +311,14 @@ class DesktopBatch:
                         self._state.update(nextChapterId=chapter_id, nextChapter=self._state["currentChapter"])
                         self._persist()
                         state, _ = studio._read_chapter(chapter_id)
-                        if not self.model_ready(state["model"]) and not studio._cast_for(state["lines"]):
-                            raise RuntimeError("本地模型缺失或校验已失效，请检查后手动继续")
+                        selected_model = self._state["generationModel"]
+                        self._require_models(studio, state, selected_model, recast_roles=recast_roles,
+                            previous=published[chapter_id]["snapshot"] if recast_roles else None)
                         options = {}
                         if recast_roles:
                             options["recast_from"] = (published[chapter_id]["snapshot"], recast_roles)
-                        ticket = studio.create_job({"kind": "chapter", "rev": state["rev"]},
+                        ticket = studio.create_job({"kind": "chapter", "rev": state["rev"],
+                                                   "generationModel": selected_model},
                                                    target_chapter_id=chapter_id, **options)
                         # create_job appends under this same lock. Hold this one
                         # stable object instead of scanning/copying all jobs on polls.

@@ -141,6 +141,8 @@ def run():
             if 'chapterRange' in payload:
                 status['batch']['chapterRange'] = payload['chapterRange']
                 status['batch'].pop('rangeRecoveryRequired', None)
+            if 'generationModel' in payload:
+                status['batch']['generationModel'] = payload['generationModel']
             status['batch'].update(phase='running', active=True, error='')
             status['busy'] = True
         elif path == '/desktop/batch/stop':
@@ -392,6 +394,7 @@ def run():
             # The actual chapter number differs from its catalogue position: a
             # preface precedes an excerpt beginning at 49, with opaque stable IDs.
             silent_chapters = 0
+            status['optionalModels'] = {'cosyvoice3': {'ready': True, 'phase': 'ready'}}
             completed_by_book['first'] = 1
             catalog_overrides['first'] = [{'id': 'preface', 'name': '序', 'chapterNumber': None, 'audioStatus': 'ungenerated'}] + [
                 {'id': f'opaque-{number + 100}', 'name': f'第{number}章 原书标题{number}', 'chapterNumber': number,
@@ -409,9 +412,13 @@ def run():
             expect(page.locator('#desktop-range-end')).to_have_value('opaque-180')
             expect(page.locator('#desktop-range-summary')).to_contain_text('共 31 章（含首尾）')
             expect(page.locator('#desktop-range-summary')).to_contain_text('1 章已有成品')
+            expect(page.locator('#desktop-batch-model')).to_have_value('script')
+            expect(page.locator('#desktop-batch-model option[value="voxcpm1"]')).to_be_disabled()
+            page.locator('#desktop-batch-model').select_option('cosyvoice3')
             page.locator('#desktop-batch-start').click()
             expect(page.locator('#desktop-batch-stop')).to_be_visible()
-            assert batch_payloads[-1] == {'bookId': 'first', 'chapterRange': {'startChapterId': 'opaque-150', 'endChapterId': 'opaque-180'}}
+            assert batch_payloads[-1] == {'bookId': 'first', 'generationModel': 'cosyvoice3', 'chapterRange': {'startChapterId': 'opaque-150', 'endChapterId': 'opaque-180'}}
+            expect(page.locator('#desktop-batch-model')).to_be_disabled()
             expect(page.locator('#desktop-batch-mode')).to_be_disabled()
             page.locator('#desktop-batch-stop').click()
             expect(page.locator('#desktop-batch-detail')).to_contain_text('继续会保留所选范围')
@@ -423,6 +430,7 @@ def run():
             page.reload()
             expect(page.locator('#desktop-range-start')).to_have_value('opaque-150')
             expect(page.locator('#desktop-range-end')).to_have_value('opaque-180')
+            expect(page.locator('#desktop-batch-model')).to_have_value('cosyvoice3')
             # A canonical scope changed outside this view must update controls
             # even when the book, catalogue and selection mode are unchanged.
             for start in ('opaque-149', 'opaque-150'):
@@ -446,7 +454,19 @@ def run():
                 if chapter.get('chapterNumber') is not None and 50 <= chapter['chapterNumber'] <= 80:
                     chapter['audioStatus'] = 'generated'
             completed_by_book['first'] = 31
+            # The old MP3s still exist while a role update is paused.
+            status['batch'].update(phase='stopped', recastRoleIds=['narrator'], total=2, completed=1)
+            page.locator('#desktop-models-open').click()
+            page.locator('#desktop-model-refresh').click()
+            page.keyboard.press('Escape')
+            expect(page.locator('#desktop-batch-heading')).to_have_text('更新角色配音')
+            expect(page.locator('#desktop-batch-start')).to_have_text('继续更新角色配音')
+            page.locator('#desktop-batch-start').click()
+            expect(page.locator('#desktop-batch-stop')).to_be_visible()
+            assert batch_payloads[-1] == {'bookId': 'first'}
+            page.locator('#desktop-batch-stop').click()
             status['batch'].update(phase='done', processed=31, total=31, skippedGenerated=1, skippedEmpty=0)
+            status['batch'].pop('recastRoleIds')
             page.locator('#desktop-models-open').click()
             page.locator('#desktop-model-refresh').click()
             page.keyboard.press('Escape')
@@ -464,11 +484,13 @@ def run():
             assert batch_payloads[-1] == {'bookId': 'first'}
             page.locator('#desktop-batch-stop').click()
             page.locator('#desktop-batch-mode').select_option('single')
+            page.locator('#desktop-batch-model').select_option('script')
             page.locator('#desktop-range-start-search').fill('81')
             expect(page.locator('#desktop-range-end-field')).to_be_hidden()
             page.locator('#desktop-batch-start').click()
             expect(page.locator('#desktop-batch-stop')).to_be_visible()
             assert batch_payloads[-1]['chapterRange'] == {'startChapterId': 'opaque-181', 'endChapterId': 'opaque-181'}
+            assert batch_payloads[-1]['generationModel'] == 'script'
             page.locator('#desktop-batch-stop').click()
             page.locator('#desktop-batch-mode').select_option('all')
             page.locator('#desktop-batch-start').click()
@@ -482,10 +504,12 @@ def run():
             expect(page.locator('#desktop-range-summary')).to_contain_text('结束章节须在起始章节之后')
             # Unsubmitted per-book drafts must neither disappear nor leak to a
             # second excerpt whose first real chapter number is 390.
+            page.locator('#desktop-batch-model').select_option('cosyvoice3')
             page.locator('#desktop-books-open').click()
             page.locator('[data-book-id="second"]').click()
             expect(page.locator('#desktop-books')).not_to_be_visible()
             expect(page.locator('#desktop-batch-mode')).to_have_value('all')
+            expect(page.locator('#desktop-batch-model')).to_have_value('script')
             page.locator('#desktop-batch-mode').select_option('range')
             page.locator('#desktop-range-start-search').fill('50')
             expect(page.locator('#desktop-range-start')).to_have_value('')
@@ -502,6 +526,7 @@ def run():
             expect(page.locator('#desktop-books')).not_to_be_visible()
             expect(page.locator('#desktop-range-start')).to_have_value('opaque-180')
             expect(page.locator('#desktop-range-end')).to_have_value('opaque-150')
+            expect(page.locator('#desktop-batch-model')).to_have_value('cosyvoice3')
             page.reload()
             expect(page.locator('#desktop-range-start')).to_have_value('opaque-180')
             expect(page.locator('#desktop-range-end')).to_have_value('opaque-150')

@@ -132,7 +132,7 @@ class VoiceCast:
                 "signature": hashlib.sha256(raw).hexdigest()}
 
     def selection(self, book_id, chapter_range=None, role_ids=None, only_missing=True,
-                  samples=None, model=None, reference_ids=None):
+                  samples=None, model=None, reference_ids=None, role_models=None):
         with self.workspace.lock, self.workspace.studio.lock:
             self._book(book_id)
             self._load()
@@ -142,6 +142,13 @@ class VoiceCast:
             if model is not None and model not in MODELS:
                 raise APIError(400, "未知的试配模型。")
             roles = {r["id"]: r for r in studio.store["library"]["roles"]}
+            role_models = {} if role_models is None else role_models
+            if not isinstance(role_models, dict):
+                raise APIError(400, "人物模型设置须为角色与模型的对应表。")
+            if any(key not in roles for key in role_models):
+                raise APIError(422, "模型设置包含其他作品或不存在的人物。")
+            if any(value not in MODELS for value in role_models.values()):
+                raise APIError(400, "人物设置包含未知的配音模型。")
             if role_ids is not None and (not isinstance(role_ids, list) or not role_ids
                     or any(not isinstance(key, str) or key not in roles for key in role_ids)):
                 raise APIError(422, "请选择本书已有角色。")
@@ -174,36 +181,41 @@ class VoiceCast:
                 row = self._sample(studio, *found[key], reference_ids.get(key))
                 if row["id"] != key:
                     raise APIError(422, "指定台词的说话人与人物不符。")
+                target_model = role_models.get(key, model)
                 candidates = [c for c in self._state["candidates"] if c["roleId"] == key
-                              and c["status"] == "done" and (model is None or c["model"] == model)
+                              and c["status"] == "done" and (target_model is None or c["model"] == target_model)
                               and c.get("signature") == row.get("signature")]
                 row.update(candidate=copy.deepcopy(candidates[-1]) if candidates else None,
+                           model=target_model,
                            adoption=copy.deepcopy(self._state["adoptions"].get(key)),
                            history=[copy.deepcopy(h) for h in self._state["history"] if h["roleId"] == key])
-                compatible = any(c["roleId"] == key and c["status"] == "done" and c["model"] == model
+                compatible = any(c["roleId"] == key and c["status"] == "done" and c["model"] == target_model
                                  and c.get("referenceId") == row.get("referenceId")
                                  and c.get("referenceSha256") == row.get("referenceSha256")
-                                 for c in self._state["candidates"]) if model and row["ready"] else False
+                                 for c in self._state["candidates"]) if target_model and row["ready"] else False
                 row["needsTrial"] = not candidates and (key in samples or not compatible)
                 if not only_missing or row["needsTrial"]:
                     result.append(row)
-            return {"bookId": book_id, "roles": result, "model": model, "chapterRange": chapter_range}
+            return {"bookId": book_id, "roles": result, "model": model,
+                    "roleModels": copy.deepcopy(role_models), "chapterRange": chapter_range}
 
-    def start(self, book_id, model, chapter_range=None, role_ids=None, only_missing=True,
-              samples=None, reference_ids=None):
+    def start(self, book_id, model=None, chapter_range=None, role_ids=None, only_missing=True,
+              samples=None, reference_ids=None, role_models=None):
         with self.workspace.lock, self.workspace.studio.lock:
             self._book(book_id)
             if self.active:
                 raise APIError(409, "人物试配正在进行，请先暂停。")
             self.workspace.require_idle()
-            if model not in MODELS or not self.model_ready(model):
-                raise APIError(409, "请先下载并校验所选配音模型。")
-            selected = self.selection(book_id, chapter_range, role_ids, only_missing, samples, model, reference_ids)
+            selected = self.selection(book_id, chapter_range, role_ids, only_missing, samples,
+                                      model, reference_ids, role_models)
             if not selected["roles"]:
                 raise APIError(409, "所选角色均已有试听，或所选章节没有这些人物台词。")
+            targets = {role["model"] for role in selected["roles"]}
+            if None in targets or any(not self.model_ready(target) for target in targets):
+                raise APIError(409, "请先为所选人物选择并下载、校验配音模型。")
             rows = []
             for role in selected["roles"]:
-                row = dict(role, id=uuid.uuid4().hex, roleId=role["id"], roleName=role["name"], model=model,
+                row = dict(role, id=uuid.uuid4().hex, roleId=role["id"], roleName=role["name"],
                            status="queued" if role["ready"] else "error",
                            createdAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
                 for field in ("candidate", "history", "adoption"):

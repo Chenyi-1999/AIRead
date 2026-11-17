@@ -90,6 +90,23 @@ def full_cast_fixture(count=66):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_optional_chapter_models_are_validated_and_preserved(self):
+        for model in ("qwen3", "indextts2", "indextts25", "cosyvoice3", "voxcpm1"):
+            value, files = fixture()
+            value["book"]["chapters"][0]["model"] = model
+            parsed = ScriptPack(pack(value, files))
+            self.assertEqual(parsed.book["chapters"][0]["model"], model)
+        for model in (None, {}, "script", "unknown", "q8"):
+            value, files = fixture()
+            value["book"]["chapters"][0]["model"] = model
+            with self.assertRaises(ValueError):
+                ScriptPack(pack(value, files))
+            with tempfile.TemporaryDirectory() as directory:
+                manifest = Path(directory) / "book.json"
+                manifest.write_text(json.dumps(value["book"]), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    Book(manifest)
+
     def test_desktop_full_cast_and_default_remote_role_boundaries(self):
         value, files = full_cast_fixture()
         parsed = ScriptPack(pack(value, files))
@@ -264,6 +281,67 @@ class ValidationTests(unittest.TestCase):
 
 
 class PersistenceTests(unittest.TestCase):
+    def test_imported_chapter_schedule_and_role_model_priority_survive_explicit_override(self):
+        from desktop.batch import DesktopBatch
+        from desktop.test_batch import ReadyModels
+        from desktop.voice_cast import VoiceCast, role_bindings
+        from studio.tests.approved_cast import approve_cast
+        value, files = fixture()
+        first = value["book"]["chapters"][0]
+        first["model"] = "cosyvoice3"
+        first["lines"][1]["role"] = "guest"
+        second = copy.deepcopy(first)
+        second.update(id="second", name="第二章", model="indextts25")
+        for line in second["lines"]:
+            line["id"] = "second-" + line["id"]
+        value["book"]["chapters"].append(second)
+        self.work.import_book(pack(value, files), "scheduled.airead")
+        key, studio = self.work.config["active"], self.work.studio
+        self.assertEqual(studio.store["state"]["model"], "qwen3")
+        self.assertEqual(studio._read_chapter("ls-0390")[0]["model"], "cosyvoice3")
+        self.assertEqual(studio._read_chapter("second")[0]["model"], "indextts25")
+        calls = []
+        def render(snapshot, kind, line_id, directory, progress):
+            calls.append(copy.deepcopy(snapshot))
+            (directory / "audio.mp3").write_bytes(b"isolated scheduled production")
+            return {"duration": 1}
+        studio.renderer = render
+        available = [{"id": model, "available": True} for model in
+                     ("qwen3", "indextts2", "indextts25", "cosyvoice3", "voxcpm1")]
+        with patch.object(studio, "models", return_value=available):
+            approve_cast(studio)
+            cast = VoiceCast(self.work, lambda model: True)
+            cast.start(key, "voxcpm1", role_ids=["guest"], only_missing=False)
+            cast._thread.join(15)
+            self.assertFalse(cast._thread.is_alive())
+            self.assertEqual(cast.status()["phase"], "done", cast.status())
+            candidate = cast.status()["candidates"][-1]
+            cast.adopt(key, [candidate["id"]])
+            self.assertEqual(role_bindings(studio.data_dir)["guest"]["model"], "voxcpm1")
+            calls.clear()
+            batch = DesktopBatch(self.work, ReadyModels(), model_ready=lambda model: True)
+            batch.start(key, {"startChapterId": "ls-0390", "endChapterId": "second"}, generation_model="script")
+            batch._thread.join(15)
+            self.assertEqual(batch.status()["phase"], "done", batch.status())
+            self.assertEqual([call["model"] for call in calls], ["cosyvoice3", "indextts25"])
+            self.assertTrue(all(call["roleBindings"]["guest"]["model"] == "voxcpm1" for call in calls))
+            self.assertTrue(all("narrator" not in call["roleBindings"] for call in calls))
+            self.assertEqual(studio.store["state"]["model"], "qwen3")
+            ticket = studio.create_job({"kind": "chapter", "rev": studio.store["state"]["rev"],
+                                        "generationModel": "qwen3"})
+            studio.queue.join()
+            forced = next(job for job in studio.store["jobs"] if job["id"] == ticket["id"])
+            self.assertEqual(forced["status"], "done", forced)
+            self.assertEqual(forced["model"], "qwen3")
+            self.assertEqual(forced["snapshot"]["roleBindings"]["guest"]["model"], "qwen3")
+            self.assertFalse(studio.chapter_detail("ls-0390", {})["chapter"]["preview"]["stale"])
+            self.assertEqual(studio._read_chapter("ls-0390")[0]["model"], "cosyvoice3")
+            self.assertEqual(studio.store["state"]["model"], "qwen3")
+        studio.close_worker()
+        self.work = Workspace(self.root / "home", RESOURCES)
+        self.assertEqual(self.work.studio._read_chapter("second")[0]["model"], "indextts25")
+        self.assertEqual(self.work.studio.store["state"]["model"], "qwen3")
+
     def test_full_cast_edit_switch_restart_and_batch_target(self):
         value, files = full_cast_fixture()
         value["book"]["chapters"].append(dict(value["book"]["chapters"][0], id="last-chapter"))
@@ -353,6 +431,7 @@ class PersistenceTests(unittest.TestCase):
         config = copy.deepcopy(self.work.config)
         index = self.work.index.read_bytes()
         active = self.work.studio
+        existing = {item.name for item in self.work.storage.paths["workspace"].iterdir()}
         for target in ("desktop.workspace.write_json", "desktop.workspace.Workspace._open"):
             with self.subTest(target=target):
                 # The former fails while writing the staged manifest; the latter
@@ -364,12 +443,13 @@ class PersistenceTests(unittest.TestCase):
                 self.assertEqual(self.work.index.read_bytes(), index)
                 self.assertIs(self.work.studio, active)
                 self.assertEqual(os.environ["AIREAD_DATA"], str(active.data_dir))
-                self.assertEqual({item.name for item in (self.work.home / "books").iterdir()}, {"draft"})
+                self.assertEqual({item.name for item in self.work.storage.paths["workspace"].iterdir()}, existing)
                 self.assertFalse(active.closed)
 
     def test_index_failure_restores_old_worker_and_removes_new_work(self):
         from desktop.workspace import write_json
         active = self.work.studio
+        existing = {item.name for item in self.work.storage.paths["workspace"].iterdir()}
         def failing(path, value):
             if path == self.work.index:
                 raise OSError("index full")
@@ -381,7 +461,7 @@ class PersistenceTests(unittest.TestCase):
         self.assertFalse(active.closed)
         self.assertEqual(os.environ["AIREAD_DATA"], str(active.data_dir))
         self.assertEqual(len(self.work.config["books"]), 1)
-        self.assertEqual(len(list((self.work.home / "books").iterdir())), 1)
+        self.assertEqual({item.name for item in self.work.storage.paths["workspace"].iterdir()}, existing)
 
     def test_running_job_blocks_import_before_writing(self):
         self.work.studio.store["jobs"].append({"status": "running"})

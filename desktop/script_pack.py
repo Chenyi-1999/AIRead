@@ -21,7 +21,7 @@ import zipfile
 import zlib
 
 from studio import engine
-from studio.library import DESKTOP_MANIFEST_LIMIT, SAFE_ID
+from studio.library import DESKTOP_CHAPTER_MODELS, DESKTOP_MANIFEST_LIMIT, SAFE_ID
 from studio.server import APIError, DESKTOP_MAX_ROLES, text, validate_state
 
 
@@ -257,6 +257,10 @@ class ScriptPack:
             if sum(len(line["text"].strip()) for line in checked) > engine.MAX_TEXT:
                 _fail("章节超过生成字数上限")
             result = {"id": chapter_id, "name": name, "text": body, "lines": checked}
+            if "model" in chapter:
+                if chapter["model"] not in DESKTOP_CHAPTER_MODELS:
+                    _fail("章节生成模型无效")
+                result["model"] = chapter["model"]
             if "nonSpoken" in chapter:
                 result["nonSpoken"] = copy.deepcopy(chapter["nonSpoken"])
             clean.append(result)

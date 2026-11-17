@@ -212,6 +212,43 @@ class CastRenderRegressionTests(unittest.TestCase):
         with self.assertRaises(APIError):
             self.batch.recast(self.key, ["actor-a"], {"startChapterId": "c1", "endChapterId": "c4"})
 
+    def test_explicit_chapter_model_overrides_adopted_engines_and_preserves_references(self):
+        reference = self.adopt("actor-a", "indextts25")
+        before = copy.deepcopy(self.studio.store["state"])
+        self.clear_calls()
+        ticket = self.studio.create_job({"kind": "chapter", "rev": before["rev"],
+                                        "generationModel": "qwen3"})
+        self.studio.queue.join()
+        job = next(job for job in self.studio.store["jobs"] if job["id"] == ticket["id"])
+        self.assertEqual(job["status"], "done", job)
+        self.assertFalse(job.get("comparison"))
+        self.assertEqual(job["generationModel"], "qwen3")
+        self.assertEqual(job["snapshot"]["roleBindings"]["actor-a"]["referenceId"], reference)
+        self.assertTrue(self.tts.calls)
+        self.assertFalse(self.native.calls)
+        self.assertTrue(all(args["model"] == "qwen3" for _, args in self.tts.calls))
+        self.assertEqual(self.studio.store["state"], before)
+        self.assertEqual(role_bindings(self.studio.data_dir)["actor-a"]["model"], "indextts25")
+
+    def test_recast_selected_model_changes_only_selected_role_and_reuses_others(self):
+        previous = self.publish("c1")
+        self.clear_calls()
+        selection = {"startChapterId": "c1", "endChapterId": "c1"}
+        self.batch.recast(self.key, ["actor-a"], selection, generation_model="cosyvoice3")
+        self.assertEqual(self.wait_batch()["completed"], 1)
+        job = self.studio.store["jobs"][-1]
+        self.assertEqual(job["snapshot"]["model"], "qwen3")
+        self.assertEqual(job["snapshot"]["roleBindings"]["actor-a"]["model"], "cosyvoice3")
+        self.assertNotIn("actor-b", job["snapshot"]["roleBindings"])
+        self.assertEqual(job["snapshot"]["lines"], previous["snapshot"]["lines"])
+        self.assertFalse(self.tts.calls)
+        self.assertTrue(self.native.calls)
+        self.assertTrue(all(args["role"]["id"] == "actor-a" and args["model"] == "cosyvoice3"
+                            for _, args in self.native.calls))
+        with self.assertRaises(APIError):
+            self.batch.recast(self.key, ["actor-a"], selection, generation_model="cosyvoice3")
+        self.assertEqual(role_bindings(self.studio.data_dir), {})
+
 
 if __name__ == "__main__":
     unittest.main()

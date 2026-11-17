@@ -78,11 +78,15 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     <div id="desktop-batch" class="desktop-book-production" hidden>
       <div class="desktop-production-copy"><div class="desktop-production-heading"><strong id="desktop-batch-heading">整书配音</strong><span id="desktop-batch-phase" class="desktop-production-state"></span></div>
         <div class="desktop-range-picker" aria-label="配音章节范围">
-          <label class="desktop-range-mode">配音范围<select id="desktop-batch-mode"><option value="" disabled>请选择配音范围</option><option value="all">整本书</option><option value="range">指定范围</option><option value="single">单章</option></select></label>
+          <div class="desktop-generation-settings">
+            <label class="desktop-range-mode">配音范围<select id="desktop-batch-mode"><option value="" disabled>请选择配音范围</option><option value="all">整本书</option><option value="range">指定范围</option><option value="single">单章</option></select></label>
+            <label class="desktop-range-mode">生成模型<select id="desktop-batch-model" aria-describedby="desktop-batch-model-help"><option value="script">按台本调度</option></select></label>
+          </div>
           <div id="desktop-range-fields" class="desktop-range-fields" hidden>
             <label class="desktop-range-boundary"><span id="desktop-range-start-label">起始章节</span><input id="desktop-range-start-search" type="search" placeholder="输入章号或标题，如 50" aria-label="定位起始章节"><select id="desktop-range-start" aria-labelledby="desktop-range-start-label"></select></label>
             <label id="desktop-range-end-field" class="desktop-range-boundary"><span id="desktop-range-end-label">结束章节</span><input id="desktop-range-end-search" type="search" placeholder="输入章号或标题，如 80" aria-label="定位结束章节"><select id="desktop-range-end" aria-labelledby="desktop-range-end-label"></select></label>
           </div>
+          <p id="desktop-batch-model-help" class="desktop-subtle"></p>
           <p id="desktop-range-summary" class="desktop-subtle" role="status"></p>
         </div>
         <p id="desktop-batch-status" role="status"></p><progress id="desktop-batch-progress" max="1" value="0" aria-label="本书章节配音进度"></progress>
@@ -124,6 +128,7 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
   let rangeViewKey = '';
   const rangeStorageKey = bookId => `airead.batch-range:${status?.workdir || ''}:${bookId}`;
   const batchRange = () => status?.batch?.bookId === status?.active ? status.batch.chapterRange || null : null;
+  const savedBatchModel = () => status?.batch?.bookId === status?.active ? status.batch.generationModel || 'script' : 'script';
   const sameRange = (a, b) => JSON.stringify(a || null) === JSON.stringify(b || null);
   function rangeDraft() {
     const bookId = status?.active;
@@ -131,13 +136,18 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
       const saved = batchRange();
       let local;
       try { local = JSON.parse(localStorage.getItem(rangeStorageKey(bookId))); } catch { /* Storage is optional. */ }
-      const draft = local?.dirty && ['all', 'range', 'single'].includes(local.mode) ? local : {
+      const draft = (local?.dirty || local?.modelDirty) && ['all', 'range', 'single'].includes(local.mode) ? local : {
         mode: saved ? (saved.startChapterId === saved.endChapterId ? 'single' : 'range') : 'all',
         start: saved?.startChapterId || '', end: saved?.endChapterId || '', dirty: false
       };
       rangeDrafts.set(bookId, draft);
     }
     const draft = rangeDrafts.get(bookId);
+    if (status.batch?.bookId === bookId && status.batch.active) {
+      draft.dirty = false;
+      draft.modelDirty = false;
+    }
+    if (!draft.modelDirty) draft.model = savedBatchModel();
     if (!draft.dirty) {
       const saved = batchRange();
       draft.mode = status.batch?.rangeRecoveryRequired ? '' : saved ? (saved.startChapterId === saved.endChapterId ? 'single' : 'range') : 'all';
@@ -181,6 +191,22 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
       }
     }
     $('#desktop-batch-mode').value = draft.mode;
+    const modelSelect = $('#desktop-batch-model');
+    const choices = localModels();
+    const modelsKey = choices.map(model => Number(model.ready)).join('');
+    if (modelSelect.dataset.modelsKey !== modelsKey) {
+      const options = choices.map(({id, label, ready}) => {
+        const option = new Option(ready ? label : label + ' · 未就绪', id);
+        option.disabled = !ready;
+        return option;
+      });
+      modelSelect.replaceChildren(new Option('按台本调度', 'script'), ...options);
+      modelSelect.dataset.modelsKey = modelsKey;
+    }
+    modelSelect.value = draft.model;
+    $('#desktop-batch-model-help').textContent = draft.model === 'script'
+      ? '优先使用角色已采用的模型，其次使用台本指定的章节模型，最后使用作品默认模型。'
+      : '所选章节的所有角色使用这个模型，并沿用各自的参考音。';
     $('#desktop-range-fields').hidden = !draft.mode || draft.mode === 'all';
     $('#desktop-range-end-field').hidden = draft.mode === 'single';
     $('#desktop-range-start-label').textContent = draft.mode === 'single' ? '所选章节' : '起始章节';
@@ -205,6 +231,13 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     if (!draft.start) draft.start = activeChapterId?.() || '';
     if (!draft.end) draft.end = draft.start;
     storeRange(draft); rangeViewKey = ''; render();
+  };
+  $('#desktop-batch-model').onchange = event => {
+    const draft = rangeDraft();
+    draft.model = event.target.value;
+    draft.modelDirty = draft.model !== savedBatchModel();
+    storeRange(draft);
+    render();
   };
   for (const boundary of ['start', 'end']) {
     $(`#desktop-range-${boundary}`).onchange = () => {
@@ -249,6 +282,9 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
   }
   function desktopModelState(id) {
     return id === 'qwen3' ? status?.models : status?.optionalModels?.[id];
+  }
+  function localModels() {
+    return comparisonModels.map(model => ({...model, ready: desktopModelState(model.id)?.ready === true}));
   }
   const modelPhaseLabel = phase => ({missing: '未安装', checking: '正在检查', downloading: '正在下载', verifying: '正在校验', ready: '已就绪', cancelled: '已暂停', error: '下载失败'})[phase] || phase || '未安装';
   function renderOptionalModels() {
@@ -473,8 +509,7 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     $('#desktop-models-open').title = `本地模型 · ${phaseLabels[phase] || phase}`;
     $('#desktop-workdir').textContent = status.workdir || '未设置工作目录';
     $('#desktop-books-busy').hidden = !status.busy;
-    const selectedModel = document.querySelector('#model-select')?.value || 'qwen3';
-    renderBookWorkspace(desktopModelState(selectedModel)?.ready === true);
+    renderBookWorkspace(anyReady);
     $('#desktop-book-count').textContent = `${(status.books || []).length} 部`;
     const nextBooksKey = JSON.stringify([status.active, status.books, status.pendingBookDeletes]);
     if (nextBooksKey !== booksKey) {
@@ -527,7 +562,7 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     renderComparison();
     castPanel?.update(status);
   }
-  function renderBookWorkspace(ready) {
+  function renderBookWorkspace(anyReady) {
     const book = status.activeBook || status.books?.find(item => item.id === status.active) || {};
     const batch = status.batch?.bookId === status.active ? status.batch : {};
     const draft = status.active === 'draft';
@@ -540,7 +575,10 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     const blocked = actionPending || needsLoad || statusError || !loadedBookMatches(status.active);
     const selection = renderRangePicker(blocked || !!batch.active || !!status.busy);
     const {draft: rangeState, range, valid: rangeValid, selected} = selection;
+    const ready = rangeState.model === 'script' ? anyReady : desktopModelState(rangeState.model)?.ready === true;
     const savedSelection = !rangeState.dirty && sameRange(range, batch.chapterRange);
+    const recasting = savedSelection && !rangeState.modelDirty && batch.recastRoleIds?.length > 0
+      && ['running', 'stopping', 'stopped', 'paused', 'voiceReview'].includes(batch.phase);
     const ranged = !!range;
     const rangeCompleted = selected.filter(chapter => chapter.audioStatus === 'generated').length;
     const remaining = selected.filter(chapter => chapter.audioStatus !== 'generated' && chapter.hasSpeech !== false);
@@ -548,8 +586,8 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     // output. Older catalogues may only identify empty chapters in batch state.
     const rangeDone = ranged && rangeValid && selected.length > 0 && !batch.active && (!remaining.length || savedSelection && batch.phase === 'done'
       && remaining.every(chapter => chapter.hasSpeech === undefined) && remaining.length <= (Number(batch.skippedEmpty) || 0));
-    const scopeDone = !rangeValid ? false : ranged ? rangeDone : done;
-    const scopePhase = rangeState.dirty || !rangeValid ? 'idle' : phase;
+    const scopeDone = rangeValid && !recasting && (ranged ? rangeDone : done);
+    const scopePhase = rangeState.dirty || rangeState.modelDirty || !rangeValid ? 'idle' : phase;
     $('#desktop-active-book').textContent = book.title || '自由剧本';
     const copies = (status.books || []).filter(item => item.title === book.title);
     const shortId = status.books?.find(item => item.id === status.active)?.shortId;
@@ -563,9 +601,9 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     $('#desktop-batch-phase').textContent = scopeDone ? '已完成' : phases[scopePhase] || '待开始';
     $('#desktop-batch-phase').dataset.phase = scopeDone ? 'done' : scopePhase || 'idle';
     const scope = ranged ? (rangeState.mode === 'single' ? '本章' : '所选范围') : '本书';
-    $('#desktop-batch-heading').textContent = batch.active ? `${scope}正在连续配音` : scopeDone ? `${scope}配音已完成` : ranged ? '范围配音' : '整书配音';
+    $('#desktop-batch-heading').textContent = recasting ? '更新角色配音' : batch.active ? `${scope}正在连续配音` : scopeDone ? `${scope}配音已完成` : ranged ? '范围配音' : '整书配音';
     const nextSelected = remaining[0]?.name || '';
-    const target = rangeState.dirty ? nextSelected : (batch.active || ['voiceReview', 'paused'].includes(phase))
+    const target = rangeState.dirty ? nextSelected : (recasting || batch.active || ['voiceReview', 'paused'].includes(phase))
       ? batch.currentChapter || batch.nextChapter || book.nextChapter || ''
       : ranged ? nextSelected || batch.nextChapter || '' : book.nextChapter || batch.nextChapter || '';
     let line = target ? `${batch.active ? '正在生成' : scopePhase === 'voiceReview' ? '待确认章节' : '接下来生成'} · ${target}` : `按章节顺序，生成${scope}尚无成品的章节。`;
@@ -577,11 +615,16 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     const jobTotal = Number(batch.jobTotal) || 0, jobProgress = Number(batch.jobProgress) || 0;
     $('#desktop-batch-progress').value = scopeDone ? 1 : ranged ? savedSelection && Number.isFinite(batch.progress) ? batch.progress : selected.length ? rangeCompleted / selected.length : 0 : total - silent > 0
       ? Math.min(1, (completed + (batch.active && jobTotal ? jobProgress / jobTotal : 0)) / (total - silent)) : 0;
+    if (recasting) $('#desktop-batch-progress').value = Number(batch.progress) || 0;
     const skipped = savedSelection && ranged ? `本次已处理 ${Number(batch.processed) || 0} / ${Number(batch.total) || selected.length} 章，跳过 ${Number(batch.skippedGenerated) || 0} 章已有成品、${Number(batch.skippedEmpty) || 0} 章无台词。` : '';
-    $('#desktop-batch-detail').textContent = (rangeState.dirty ? '' : batch.error) || (batch.active && batch.jobLabel ? batch.jobLabel : scopeDone ? (ranged ? '到达结束章节后自动结束，不会继续生成范围外章节。' : silent ? `${silent} 章无需配音。` : '') : scopePhase === 'stopped' ? `已暂停；继续会保留${scope}范围并跳过已有成品。` : scopePhase === 'paused' ? `生成中断；重试仍只处理${scope}，已生成的章节会跳过。` : '已完成的章节会自动跳过；新角色可按需试听后确认。') + (skipped ? ` ${skipped}` : '');
-    $('#desktop-batch-detail').classList.toggle('desktop-production-error', !rangeState.dirty && !!batch.error && batch.phase !== 'voiceReview');
+    $('#desktop-batch-detail').textContent = (rangeState.dirty || rangeState.modelDirty ? '' : batch.error) || (batch.active && batch.jobLabel ? batch.jobLabel : scopeDone ? (ranged ? '到达结束章节后自动结束，不会继续生成范围外章节。' : silent ? `${silent} 章无需配音。` : '') : scopePhase === 'stopped' ? `已暂停，继续会保留${scope}范围和生成模型，并跳过已有成品。` : scopePhase === 'paused' ? `生成中断，重试仍只处理${scope}，已生成的章节会跳过。` : '已完成的章节会自动跳过，新角色可按需试听后确认。') + (skipped ? ` ${skipped}` : '');
+    $('#desktop-batch-detail').classList.toggle('desktop-production-error', !rangeState.dirty && !rangeState.modelDirty && !!batch.error && batch.phase !== 'voiceReview');
     $('#desktop-batch-start').hidden = scopeDone || !!batch.active || scopePhase === 'voiceReview';
     $('#desktop-batch-start').textContent = ranged ? (scopePhase === 'paused' ? '重试所选范围' : rangeState.dirty ? '开始所选章节配音' : '继续所选章节配音') : scopePhase === 'paused' ? '重试并继续配音' : !rangeState.dirty && (completed || ['stopped', 'paused'].includes(scopePhase)) ? '继续本书配音' : '开始整书配音';
+    if (recasting) {
+      $('#desktop-batch-start').textContent = '继续更新角色配音';
+      $('#desktop-batch-detail').textContent = batch.error || `已更新 ${Number(batch.completed) || 0} / ${Number(batch.total) || 0} 章，沿用上次选定的角色。`;
+    }
     $('#desktop-batch-start').disabled = blocked || status.busy || !ready || scopeDone || !rangeValid || total === 0;
     $('#desktop-batch-review').hidden = scopeDone || scopePhase !== 'voiceReview';
     $('#desktop-batch-review').disabled = blocked || status.busy;
@@ -729,11 +772,13 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
       if (!resume && !selection.valid) throw new Error('请选择有效的起止章节后再开始配音。');
       const body = {bookId};
       if (!resume && selection.draft.dirty) body.chapterRange = selection.range;
+      if (!resume && selection.draft.modelDirty) body.generationModel = selection.draft.model;
       if (!await save()) throw new Error('当前编辑尚未保存，请处理保存提示后再开始配音。');
       assertBook(bookId);
       await request('/desktop/batch/start', body);
       assertBook(bookId);
       selection.draft.dirty = false;
+      selection.draft.modelDirty = false;
       storeRange(selection.draft);
       bookWorkspace.scrollIntoView({behavior: 'auto', block: 'nearest'});
     } finally {
@@ -762,7 +807,9 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
       // action first so its explicit completion callback can start the batch.
       actionPending = false;
       render();
-      await openVoiceReview({completeLabel: batchRange() ? '继续所选章节配音' : '继续本书配音', onComplete: () => startBatch(bookId, true)});
+      const completeLabel = status.batch.recastRoleIds?.length ? '继续更新角色配音'
+        : batchRange() ? '继续所选章节配音' : '继续本书配音';
+      await openVoiceReview({completeLabel, onComplete: () => startBatch(bookId, true)});
     } catch (exc) {
       error(exc.message, 'workspace');
     } finally { actionPending = false; render(); }
@@ -785,7 +832,7 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     switchBook(`/desktop/books/import?name=${encodeURIComponent(file.name)}`, file, true);
   };
   const {mountCast} = await import('/desktop/cast.js');
-  castPanel = mountCast({save,ask,getSelectedSample:auditionSelection,getBookId:()=>status?.active,getModel:()=>document.querySelector('#model-select')?.value,
+  castPanel = mountCast({save,ask,getSelectedSample:auditionSelection,getBookId:()=>status?.active,getModel:()=>document.querySelector('#model-select')?.value,getModels:localModels,
     getRange:scope=>scope==='all'?null:scope==='chapter'?(activeChapterId()?{startChapterId:activeChapterId(),endChapterId:activeChapterId()}:undefined):rangeSelection().valid?rangeSelection().range:undefined,
     busy:()=>actionPending||needsLoad||statusError||status?.busy,refresh});
   const poll = async () => {

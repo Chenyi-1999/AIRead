@@ -369,3 +369,27 @@
 - Codex 主代理续记 20261117-200320-AIREAD-170-GITEE-PREPARE。源码提交 f3e190b2ded026c3949b639614db1ff9348532ca 已同步到 Gitee master 和 v1.7.0 标签。正式发行 https://gitee.com/star1999/airead/releases/tag/v1.7.0 已公开，发行编号 1320132，公开接口返回 prerelease=false。
 - Gitee 返回仓库附件总配额 1 GB。1.7.0 发布首尾两卷、Windows 下载器 ZIP、安装说明及 SHA256SUMS.txt，中间五卷从 1.6.0 发行下载，与 1.7.0 所需数据逐字节相同。保留 1.6.0 的全部附件。以公开地址回读七卷和三件辅助附件，校验全部散列，7-Zip 测试及解压通过。另在 Windows 空目录中从公开 ZIP 运行下载器，所得安装程序为 577738033 字节，SHA-256 为 1556e2c89e6bbbbe4d3d3a2998be76190a50db8c1e7ae801ef4cb4bd68e7a369，与 dist 和独立安装包归档一致。
 - 五件公开附件、离线恢复说明与验收记录归档到 D:/A_GPT/GPT-BackUp/GPT-AIRead/2026-11/GPT-AIRead__2026-11-17_203646__历史发布__Windows-1.7.0-Gitee发行附件__850dda81.zip，归档文件及成员校验通过，ZIP SHA-256 为 b96a6102aa65af3b8458ddc2f165699666b0f5178318a7ea7df3e63c5b2e13ff。使用下载器时，中间五卷依赖 1.6.0 公开附件；D 盘独立安装包可直接恢复。本次后续提交只改 CHANGELOG.md，发行已完成，未涉及应用服务器部署。
+
+## 2026-11-17 20:59:06 Asia/Shanghai · AIREAD-170-QA-MANUAL-CLEAN-20261117-46E3
+
+- Codex 主代理与 qa_script、recycle_inventory、restore_tmp 按用户要求交付手动管理员清理脚本。文件为 tools/Clear-AIReadQA.ps1、tools/cleanup-qa170.ps1、tools/cleanup-qa170.manifest.json 及本记录。仅列入 20261117-075751-AIREAD-170-QA-CLEANUP-BLOCKED 中明确的 11 个 workbench170-ca3fc172 子目录。两份正式归档覆盖 1.7.0 源码和安装包；QA 目录是构建和测试临时副本，其缓存本身不属于这两份归档。
+- Windows PowerShell 5.1 实际运行默认只读预览，核对完整归档 123cc90e、4988fb09 和固定清单中现存文件。结果为 2,865 个文件、1,126 个目录、249,901,286 字节，包含 11 个顶层目录中的空目录。同层 18 个报告及日志不在删除清单。应用模式需要管理员和 -Apply，按普通文件和空目录逐项处理；锁占用或内容不匹配会停止，可重新预览并续作。修改过的配套文件、目标散列错误、用目录代替文件、非规范路径四项只读拒绝测试通过；默认执行策略拦截初次 Windows PowerShell 启动，使用单进程 RemoteSigned 后完成验证。
+- 当前用户 C 盘回收站只读检查，匹配项目 dist 旧交付件为 0。本脚本不清理回收站或没有明确清单的早期恢复夹具。历史命令曾被自动审批拦截，此次按用户要求仅交付脚本，没有执行实际删除、解锁、改权限或清空回收站，释放空间 0。管理员实际执行及届时的文件锁状态由用户验证。
+- 按统一归档流程存至 D:/A_GPT/GPT-BackUp/GPT-AIRead/2026-11/GPT-AIRead__2026-11-17_205743__历史发布__1.7.0隔离构建清理脚本与核验清单__00004dab.zip，独立复验 ZIP SHA-256 8caed45478dc89976e123e21a460224da6bc10cbad7655bd0e19ae32e82db255、外部校验文件、JSONL 索引与 ZIP 内三个配套文件；成员 CRC 通过。未作 Git 提交、推送或服务器部署。
+
+## 2026-11-17 21:24:48 Asia/Shanghai · AIREAD-171-MODEL-SELECTION-20261117-212448
+
+- Codex 主代理、chapter_engines、role_engines、cast_controls 与 model_review 根据用户要求调整 Windows 1.7.1。desktop/web/desktop.js、desktop/web/desktop.css 在范围控件旁增加按台本或指定模型的选择，以作品为单位保留草稿及续作设置。desktop/web/cast.js 在全书角色页提供批量模型、逐人模型覆盖、单人试配及采用；同范围重读保留勾选，跨章或作品会核对出场角色。
+- desktop/launcher.py、desktop/batch.py、desktop/voice_cast.py 与 studio/server.py 接通 generationModel 和 roleModels。实际合成按角色已采用模型、台本显式章节模型、作品默认模型依次调度，指定引擎时保留原有角色参考音。区分角色重配续作和新发起的普通配音，任务的实际模型与台本来源分开登记。desktop/script_pack.py、studio/library.py 接受并保留台本包可选章节模型。新的参考声线可由 Qwen3 创建；已有参考音的确认独立于 Qwen3 安装状态。说明更新于 README.md、studio/API.md，桌面版本登记于 desktop/installer.iss。
+- 追加或更新 desktop/test_batch.py、test_voice_cast.py、test_cast_render_regression.py、test_script_pack.py、test_desktop_ui.py、test_comparison_ui.py、test_cast_model_ui.py。章节、台本、声线确认和书库组合回归 122 项通过，另测多角色重配的来源过期判定通过。真实 FFmpeg 配合替代推理的 5 项成片回归通过。角色组件与整页 Chrome 测试 2 项通过，核对 390px 布局、混合模型、单人生成、采用和切书。工作台 Chrome 已验证范围模型选择、暂停续作、语音确认、重启、切书及草稿隔离，后续补测旧成片角色更新的继续入口。本次正在准备独立 1.7.1 Windows 安装包，交付校验结果另记。未 Git 提交、推送或服务器部署。
+
+## 2026-11-17 21:39:31 Asia/Shanghai · AIREAD-171-WINDOWS-VERIFIED-20261117-213931
+
+- Codex 主代理、role_engines、model_review 续记 AIREAD-171-MODEL-SELECTION-20261117-212448。新的 UI、书库、曾暂停的角色更新及模型选择路径通过 Chrome 回归。额外组合运行 desktop 与 studio 的 274 项 unittest，272 项通过、2 项跳过，无失败。真实冻结 WebView2 使用 32 章独立作品，核对第 20 至 30 章（11 章）、按台本和指定 Qwen3 切换、批量和逐角色选择以及本机角色选择接口，页面异常为零。冻结版比对 15 个模块、8 份资源。
+- Windows 标准 build.ps1 首次 ISCC 遇到资源更新错误 110。在新 D 盘输出目录复用同一冻结程序封包成功，复制到 dist 后以 desktop/archive_release.py 登记源码和交付件。dist/声间有声书工作室-1.7.1-Setup-x64.exe 产品版本 1.7.1，577743667 字节，SHA-256 fe1100507496d8c3ab5714df589905579eb9fc697c4119d38e467cee8a937c62。D:/A_GPT/GPT-BackUp/GPT-AIRead/2026-11 下的同批源码快照 f3c83b50、历史发布 929c4362 校验通过，独立回读安装包与 dist 相同。校验报告为 D:/A_GPT/AIRead-Desktop-QA/workbench171-ca5efcca/release-verified.json。
+- 本机已知模型目录缺少 CosyVoice3 权重。使用已安装的 Qwen3 经实际批量 API 仅选第 20 章，确认原生 CPU 引擎已加载并开始采样，在验收设定的 180 秒时限取消，未得到该次真实成片。接口、模型调度、成片流水线及 UI 的回归结果与本项实机听感验证分别登记。本条仅更新 CHANGELOG.md，Windows 1.7.1 已本地交付并归档，未 Git 提交、推送、Gitee 发布或服务器部署。
+
+## 2026-11-17 22:12:17 Asia/Shanghai · AIREAD-171-GITEE-PREPARE-20261117-221217
+
+- Codex 主代理及 source171、asset171 按用户要求将 Windows 1.7.1 源码与安装包发布至 Gitee。对照 D 盘源码快照 f3c83b50 核对 20 个版本文件，19 个内容完全一致，CHANGELOG.md 在归档后仅追加。发行范围包括本版 README.md、CHANGELOG.md、desktop 与 studio 修改和新增的 desktop/test_cast_model_ui.py。独立制本技能、书稿校读材料和其他清理工具属于本地工作文件。
+- 安装程序 577743667 字节，SHA-256 为 fe1100507496d8c3ab5714df589905579eb9fc697c4119d38e467cee8a937c62，与归档 929c4362 的 EXE 一致。v1.7.1 的新首尾卷配合 v1.6.0 公开的五份相同中间卷成功通过 7-Zip 本地校验并还原原件；Windows 下载器的 5 项本地保护与恢复回归通过。完整源码、功能与打包验证见 AIREAD-171-WINDOWS-VERIFIED-20261117-213931。本条记录时尚未完成推送或发布，公开回读与归档结果另记。

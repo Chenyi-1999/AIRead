@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from desktop import test_comparison as comparison_fixture
+from desktop import test_batch as batch_fixture
 from desktop.voice_cast import VoiceCast, role_bindings
 from studio.server import APIError
 
@@ -66,6 +67,73 @@ class VoiceCastTests(unittest.TestCase):
             self.cast.selection(self.key, role_ids=["foreign-role"])
         with self.assertRaises(APIError):
             self.cast.selection("different-book")
+
+    def test_mixed_role_models_render_serially_and_persist_independent_adoptions(self):
+        ids = [role["id"] for role in self.studio.store["library"]["roles"]]
+        targets = {ids[0]: "cosyvoice3", ids[1]: "indextts25"}
+        self.cast.model_ready = lambda model: model in targets.values()
+        self.cast.start(self.key, "qwen3", role_ids=ids[:2], role_models=targets)
+        state = self.wait()
+        self.assertEqual(state["phase"], "done", state)
+        rows = state["candidates"]
+        self.assertEqual({row["roleId"]: row["model"] for row in rows}, targets)
+        self.assertEqual(self.calls, [(targets[row["roleId"]], row["lineId"]) for row in rows])
+        self.assertEqual(role_bindings(self.studio.data_dir), {})
+        self.cast.adopt(self.key, [row["id"] for row in rows])
+        self.cast = VoiceCast(self.work, lambda model: True)
+        bindings = self.cast.status()["adoptions"]
+        self.assertEqual({role: value["model"] for role, value in bindings.items()}, targets)
+        self.assertNotIn(ids[2], bindings)
+
+    def test_role_model_selection_filters_candidates_and_missing_roles_individually(self):
+        ids = [role["id"] for role in self.studio.store["library"]["roles"]]
+        self.trial()
+        targets = {ids[0]: "indextts25", ids[1]: "voxcpm1"}
+        selected = self.cast.selection(self.key, model="cosyvoice3", role_models=targets)
+        self.assertEqual(selected["roleModels"], targets)
+        self.assertEqual({row["id"]: row["model"] for row in selected["roles"]}, targets)
+        self.assertTrue(all(row["candidate"] is None and row["needsTrial"] for row in selected["roles"]))
+        self.cast.start(self.key, "cosyvoice3", role_models=targets)
+        self.assertEqual(self.wait()["phase"], "done")
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(self.cast.selection(self.key, model="cosyvoice3", role_models=targets)["roles"], [])
+        targets[ids[0]] = "cosyvoice3"
+        selected = self.cast.selection(self.key, model="cosyvoice3", role_models=targets, only_missing=False)
+        self.assertEqual({row["id"]: row["candidate"]["model"] for row in selected["roles"]},
+                         {ids[0]: "cosyvoice3", ids[1]: "voxcpm1", ids[2]: "cosyvoice3"})
+
+    def test_mixed_role_model_resume_keeps_completed_roles_and_original_targets(self):
+        ids = [role["id"] for role in self.studio.store["library"]["roles"]]
+        targets = {ids[0]: "indextts25", ids[1]: "cosyvoice3"}
+        self.release.clear()
+        self.cast.start(self.key, role_ids=ids[:2], role_models=targets)
+        self.assertTrue(self.entered.wait(5))
+        self.cast.stop(self.key)
+        self.release.set()
+        self.assertEqual(self.wait()["phase"], "stopped")
+        self.cast = VoiceCast(self.work, lambda model: True)
+        self.cast.resume(self.key)
+        state = self.wait()
+        self.assertEqual(state["phase"], "done")
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual({row["roleId"]: row["model"] for row in state["candidates"]}, targets)
+
+    def test_invalid_or_unavailable_role_models_never_create_jobs_or_adoptions(self):
+        role = self.studio.store["library"]["roles"][0]["id"]
+        invalid = ([], "cosyvoice3", {"foreign-role": "cosyvoice3"},
+                   {role: "missing-model"}, {role: None}, {role: ["cosyvoice3"]})
+        for targets in invalid:
+            with self.subTest(role_models=targets), self.assertRaises(APIError):
+                self.cast.start(self.key, "cosyvoice3", role_models=targets)
+        with self.assertRaises(APIError):
+            self.cast.start(self.key, role_models={role: "cosyvoice3"})
+        self.cast.model_ready = lambda model: False
+        with self.assertRaises(APIError):
+            self.cast.start(self.key, role_ids=[role], role_models={role: "cosyvoice3"})
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.studio.store["jobs"], [])
+        self.assertEqual(role_bindings(self.studio.data_dir), {})
+        self.assertFalse((self.studio.data_dir / "voice-cast.json").exists())
 
     def test_failed_role_does_not_mutate_existing_adoption_and_can_resume(self):
         self.trial()
@@ -166,6 +234,26 @@ class VoiceCastTests(unittest.TestCase):
         self.assertTrue(row["ready"])
         self.assertEqual(row["referenceId"], reference)
         self.assertEqual(role_bindings(self.studio.data_dir), {})
+
+
+class VoiceCastTransportTests(unittest.TestCase):
+    setUp = batch_fixture.DesktopBookScopeTests.setUp
+    close = batch_fixture.DesktopBookScopeTests.close
+    request = batch_fixture.DesktopBookScopeTests.request
+
+    def test_selection_and_start_forward_per_role_model_overrides(self):
+        targets = {"narrator": "cosyvoice3", "hero": "voxcpm1"}
+        payload = {"bookId": "draft", "model": "qwen3", "roleModels": targets,
+                   "roleIds": ["narrator", "hero"], "onlyMissing": False}
+        for action in ("select", "start"):
+            method = "selection" if action == "select" else action
+            with self.subTest(action=action), patch.object(self.service.voice_cast, method,
+                    return_value={"roles": []}) as operation:
+                status, body = self.request("POST", "/desktop/voice-cast/" + action, payload)
+                self.assertEqual(status, 200, body)
+                operation.assert_called_once_with("draft", chapter_range=None,
+                    role_ids=payload["roleIds"], only_missing=False, samples=None,
+                    reference_ids=None, model="qwen3", role_models=targets)
 
 
 if __name__ == "__main__":
