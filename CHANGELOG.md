@@ -393,3 +393,9 @@
 
 - Codex 主代理及 source171、asset171 按用户要求将 Windows 1.7.1 源码与安装包发布至 Gitee。对照 D 盘源码快照 f3c83b50 核对 20 个版本文件，19 个内容完全一致，CHANGELOG.md 在归档后仅追加。发行范围包括本版 README.md、CHANGELOG.md、desktop 与 studio 修改和新增的 desktop/test_cast_model_ui.py。独立制本技能、书稿校读材料和其他清理工具属于本地工作文件。
 - 安装程序 577743667 字节，SHA-256 为 fe1100507496d8c3ab5714df589905579eb9fc697c4119d38e467cee8a937c62，与归档 929c4362 的 EXE 一致。v1.7.1 的新首尾卷配合 v1.6.0 公开的五份相同中间卷成功通过 7-Zip 本地校验并还原原件；Windows 下载器的 5 项本地保护与恢复回归通过。完整源码、功能与打包验证见 AIREAD-171-WINDOWS-VERIFIED-20261117-213931。本条记录时尚未完成推送或发布，公开回读与归档结果另记。
+
+## 2026-11-17 22:41:16 Asia/Shanghai · AIREAD-171-GITEE-PUBLISHED-20261117-224116
+
+- Codex 主代理与 source171、asset171、online171 完成 Windows 1.7.1 正式发行。20 个相关源码、测试及记录文件随提交 eefae6a6c8d41d8d6240d713bef036cf68d6abb4 推送至 Gitee master 和 v1.7.1 标签。公共 HTTPS Git 标签可读，接口对照七个关键文件的 Git 内容一致。正式发行 https://gitee.com/star1999/airead/releases/tag/v1.7.1 的编号为 1320637，prerelease=false，发布页匿名访问 HTTP 200。
+- 发布 .001、.007、Windows 下载器 ZIP、安装说明和 SHA256SUMS.txt；.002 至 .006 自动复用 v1.6.0 公开的相同字节。两次从 Windows 空目录匿名运行官方下载器均还原出 577743667 字节原版 EXE，SHA-256 fe1100507496d8c3ab5714df589905579eb9fc697c4119d38e467cee8a937c62。第一次独立记录环节有共享卷索引误差，修正校验脚本后再次公开下载。第二次独立核对七卷 SHA-256、7-Zip 完整性、安装包散列，以及三个辅助附件与本地交付件的逐字节比对，全部通过。本次公开验收还原件及临时下载目录均已清理。
+- 五件原始附件、共享卷恢复说明与公开验收记录已归档 D:/A_GPT/GPT-BackUp/GPT-AIRead/2026-11/GPT-AIRead__2026-11-17_224005__历史发布__Windows-1.7.1-Gitee发行附件__26ce68f7.zip，重新计算 ZIP SHA-256 为 72324c993e799a116be1a1057603041b297f6be6fdfb6490d80f303a3f3de88e，逐项归档校验和独立 ZIP CRC、下载器与验收报告回读通过。本条仅追加 CHANGELOG.md 以登记正式发行，源码标签保持发行提交，无服务器部署。
