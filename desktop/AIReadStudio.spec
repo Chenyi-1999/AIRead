@@ -14,7 +14,7 @@ data = [resource(name) for name in (
     "studio/web/assets/script-parser.js", "studio/books/laoshiren_cast.json",
     "studio/books/laoshiren_ch01_dialogue.txt", "studio/books/laoshiren_ch01_scenes.txt",
     "studio/books/laoshiren_ch01_details.json",
-    "desktop/model_manifest.json", "desktop/optional_manifest.json", "desktop/web/desktop.js", "desktop/web/desktop.css",
+    "desktop/model_manifest.json", "desktop/optional_manifest.json", "desktop/web/desktop.js", "desktop/web/cast.js", "desktop/web/desktop.css",
     "desktop/THIRD-PARTY.txt")]
 for pkg in ("pywebview", "pythonnet", "clr-loader", "bottle", "cffi", "imageio-ffmpeg"):
     dist = distribution(pkg)

@@ -24,6 +24,8 @@ NAME_FOLLOW = re.compile(r"^(?:$|[\s，,。：:！？!?；;“”「」‘’]|[
 def fingerprint(state):
     """Revision/transport metadata never changes the identity of rendered content."""
     content = {key: state[key] for key in ("title", "chapter", "model", "roles", "lines")}
+    if state.get("roleBindings"):
+        content["roleBindings"] = state["roleBindings"]
     return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":")).encode("utf-8")).hexdigest()
 

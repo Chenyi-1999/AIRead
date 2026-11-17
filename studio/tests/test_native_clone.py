@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -139,6 +140,13 @@ class NativeCloneTests(unittest.TestCase):
         process.kill.assert_called_once()
         process.wait.assert_called_once_with(timeout=10)
 
+    @unittest.skipUnless(os.name == "nt", "Windows native runtime temp root")
+    def test_child_extracts_assets_under_the_selected_data_directory(self):
+        log = self.root / "native-test.log"
+        NativeCloneTTS(self.root)._run([sys.executable, "-c", "import tempfile; print(tempfile.gettempdir())"],
+                                       self.root, log, timeout=30)
+        self.assertEqual(Path(log.read_text().strip()), self.data / "native-cache")
+
     def test_qwen_and_optional_workspaces_serialize_gpu_synthesis(self):
         other = DesktopRenderer(self.root, self.data)
         counts = {"active": 0, "peak": 0}
@@ -233,9 +241,16 @@ class NativeCloneTests(unittest.TestCase):
             self.assertFalse(items[0]["options"]["use_emotion_text"])
             self.assertEqual(items[0]["options"]["num_beams"], 1)
             self.assertEqual(len(items[0]["options"]["emotion_vector"].split(",")), 8)
-        self.assertEqual(requests[-1][1][0]["options"]["template_name"], "instruct")
-        self.assertEqual(requests[-1][1][0]["reference_text"], reference[1])
-        self.assertIn("紧迫", requests[-1][1][0]["options"]["instruct"])
+        self.assertEqual(requests[2][1][0]["options"]["template_name"], "instruct")
+        self.assertEqual(requests[2][1][0]["reference_text"], reference[1])
+        self.assertIn("紧迫", requests[2][1][0]["options"]["instruct"])
+        self.assertEqual(requests[3][0][requests[3][0].index("--family") + 1], "voxcpm1")
+        self.assertEqual(requests[3][1][0]["reference_text"], reference[1])
+        self.assertEqual(requests[3][1][0]["options"]["language"], "zh")
+        self.assertFalse(requests[3][1][0]["options"]["retry_badcase"])
+        self.assertNotIn("emotion_vector", requests[3][1][0]["options"])
+        self.assertIn("voxcpm1.weight_context_mb=64", requests[3][0])
+        self.assertIn("voxcpm1.audiovae_weight_context_mb=64", requests[3][0])
         self.assertEqual(native.last_device, "CUDA0")
 
 

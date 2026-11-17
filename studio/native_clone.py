@@ -16,7 +16,7 @@ import time
 import wave
 
 
-MODELS = ("indextts2", "indextts25", "cosyvoice3")
+MODELS = ("indextts2", "indextts25", "cosyvoice3", "voxcpm1")
 RUNTIME_VERSION = "v0.9.5"
 SYNTHESIS_LOCK = threading.RLock()
 PHASE_INSTRUCTION = {"plain": "自然清楚，保持原声", "watch": "冷静观察，克制而专注",
@@ -94,7 +94,7 @@ class NativeCloneTTS:
         output.parent.mkdir(parents=True, exist_ok=True)
         parent = Path(work_dir).resolve() if work_dir else output.parent
         parent.mkdir(parents=True, exist_ok=True)
-        family = "cosyvoice3" if model == "cosyvoice3" else "index_tts2"
+        family = model if model in ("cosyvoice3", "voxcpm1") else "index_tts2"
         phase = (performance or {}).get("phase", "plain")
         instruction = "；".join(filter(None, (direction.strip(), PHASE_INSTRUCTION.get(phase, PHASE_INSTRUCTION["plain"]))))
         # The pinned CLI reads request-sequence JSON as UTF-8. This avoids the
@@ -107,6 +107,11 @@ class NativeCloneTTS:
         if model == "cosyvoice3":
             request["reference_text"] = reference_text
             request["options"].update(template_name="instruct", instruct=instruction)
+            task = "tts"
+        elif model == "voxcpm1":
+            request["reference_text"] = reference_text
+            request["options"].update(language="zh", num_inference_steps=10,
+                                      guidance_scale=2.0, retry_badcase=False)
             task = "tts"
         else:
             # Index's documented clone interface consumes the WAV only; its
@@ -127,6 +132,11 @@ class NativeCloneTTS:
                        "--threads", str(min(8, max(1, os.cpu_count() or 1))),
                        "--request-sequence", str(sequence), "--out-dir", str(folder),
                        "--out-format", "pcm16", "--log", "--session-option", family + ".mem_saver=true"]
+            if model == "voxcpm1":
+                # These are host tensor-metadata arenas, independent of the
+                # model's actual weight buffers and the audio frame capacity.
+                for option in ("weight_context_mb", "audiovae_weight_context_mb"):
+                    command.extend(("--session-option", "voxcpm1." + option + "=64"))
             self.last_device = None
             self._run(command, exe.parent, folder / "native.log")
             detail = (folder / "native.log").read_text(encoding="utf-8", errors="replace")
@@ -173,6 +183,14 @@ class NativeCloneTTS:
         env = os.environ.copy()
         env["PATH"] = str(cwd) + os.pathsep + env.get("PATH", "")
         env["PYTHONUTF8"] = "1"
+        # audio.cpp extracts reusable tokenizer files under its Windows temp root.
+        # Keep those files with this book, including when the user moves its data.
+        if os.name == "nt":
+            data_dir = env.get("AIREAD_DATA")
+            scratch = Path(data_dir) / "native-cache" if data_dir else Path(log_path).parent
+            scratch.mkdir(parents=True, exist_ok=True)
+            temp_root = str(scratch.resolve())
+            env.update(TEMP=temp_root, TMP=temp_root, TMPDIR=temp_root)
         with Path(log_path).open("w+b") as log:
             try:
                 process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
@@ -193,5 +211,5 @@ class NativeCloneTTS:
             if process.returncode:
                 log.seek(max(0, log.seek(0, 2) - 4000))
                 detail = log.read().decode("utf-8", errors="replace")
-                raise RuntimeError("原生语音合成失败（%s）。请检查 NVIDIA 驱动和 CUDA 12.4 运行时；显存不足时关闭其他 GPU 程序或缩短台词。%s" %
+                raise RuntimeError("原生语音合成失败（%s）。请检查所选计算设备及运行库；内存或显存不足时关闭其他程序或缩短台词。%s" %
                                    (process.returncode, detail))

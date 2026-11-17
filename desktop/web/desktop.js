@@ -7,11 +7,13 @@ const comparisonModels = [
   {id: 'qwen3', label: 'Qwen3-TTS'},
   {id: 'indextts2', label: 'IndexTTS2'},
   {id: 'indextts25', label: 'IndexTTS2.5'},
-  {id: 'cosyvoice3', label: 'CosyVoice3'}
+  {id: 'cosyvoice3', label: 'CosyVoice3'},
+  {id: 'voxcpm1', label: 'VoxCPM 0.5B'}
 ];
 const bookImportLimit = 32 * 1024 * 1024;
 const packageImportLimit = 256 * 1024 * 1024;
 const svg = name => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${{
+  settings: 'M4 5h16 M4 12h16 M4 19h16 M8 3v4 M16 10v4 M10 17v4',
   model: 'M12 3 3 8v8l9 5 9-5V8z M3 8l9 5 9-5 M12 13v8',
   books: 'M4 4h7v16H4z M14 5l5-1 3 15-5 1z', close: 'M6 6l12 12 M6 18 18 6',
   folder: 'M3 6h7l2 2h9v12H3z', plus: 'M12 5v14 M5 12h14'
@@ -22,32 +24,27 @@ const bytes = value => {
     : size >= 1024 ** 2 ? `${(size / 1024 ** 2).toFixed(1)} MiB` : `${Math.round(size / 1024)} KiB`;
 };
 
-export async function mount({save, loadState, openChapter, activeChapterId, openVoiceReview, getLoadedBookId, getBookChapters, refreshJobs}) {
+export async function mount({save, loadState, openChapter, activeChapterId, openVoiceReview, getLoadedBookId, getBookChapters, refreshJobs, getAuditionSelection, ask}) {
   if (document.querySelector('#desktop-tools')) return;
   const tools = document.createElement('div');
   tools.id = 'desktop-tools';
   tools.className = 'desktop-tools';
   tools.innerHTML = `<span class="desktop-tools-label">在这台电脑上</span>
     <button class="desktop-nav-button" id="desktop-models-open" aria-haspopup="dialog" title="本地模型">${svg('model')}<span>本地模型</span><i class="desktop-model-dot" aria-hidden="true"></i></button>
-    <button class="desktop-nav-button" id="desktop-books-open" aria-haspopup="dialog" title="我的书库">${svg('books')}<span>我的书库</span></button>`;
+    <button class="desktop-nav-button" id="desktop-books-open" aria-haspopup="dialog" title="我的书库">${svg('books')}<span>我的书库</span></button>
+    <button class="desktop-nav-button" id="desktop-storage-open" aria-haspopup="dialog" title="存储设置">${svg('settings')}<span>存储设置</span></button>`;
   const sidebar = document.querySelector('.sidebar');
   sidebar.querySelector('nav').after(tools);
   const host = document.createElement('div');
   host.innerHTML = `<dialog id="desktop-models" class="modal desktop-dialog" aria-labelledby="desktop-models-title">
     <div class="modal-header"><div><span class="eyebrow">本机语音 · 按需下载</span><h2 id="desktop-models-title">本地语音模型</h2></div><button class="icon-button" data-desktop-close aria-label="关闭本地模型">${svg('close')}</button></div>
     <div class="desktop-dialog-body">
-      <div class="desktop-model-heading"><span class="desktop-state-pill" id="desktop-model-phase" role="status">正在读取模型状态</span><button class="button subtle desktop-small" id="desktop-model-refresh">检查状态</button></div>
-      <p class="desktop-description">首次使用需下载模型。Qwen3 用于全角色配音；其他模型按需下载后，可用于工作台生成和对比试听。每种模型独立检查与管理。</p>
-      <div class="desktop-download"><div class="desktop-progress-caption"><strong id="desktop-progress-number">—</strong><span id="desktop-progress-bytes">正在读取…</span></div>
-        <progress id="desktop-model-progress" max="1" value="0" aria-label="本地模型下载进度"></progress>
-        <p id="desktop-current-file" class="desktop-subtle"></p></div>
-      <ul id="desktop-model-files" class="desktop-model-files" aria-label="模型文件"></ul>
-      <div class="desktop-download-actions"><button class="button primary" id="desktop-model-start">下载本地模型</button><button class="button" id="desktop-model-cancel" hidden>暂停下载</button><span id="desktop-source" class="desktop-subtle"></span></div>
+      <button class="button subtle" id="desktop-model-refresh">检查状态</button><p class="desktop-description">在工作台选择同一个模型，即可试听台词、逐句生成或制作整章。下载可暂停并继续。</p>
+      <section class="desktop-optional-models" aria-label="配音模型"><div id="desktop-optional-model-list"></div></section>
       <section class="desktop-device-section" aria-labelledby="desktop-device-title"><div><h3 id="desktop-device-title">计算设备</h3><p class="desktop-subtle">自动优先使用可用的 NVIDIA 显卡，否则使用 CPU。</p></div>
         <label class="desktop-device-label" for="desktop-device">配音时使用<select id="desktop-device"><option value="auto">自动选择</option><option value="cuda">NVIDIA CUDA</option><option value="cpu">CPU</option></select></label>
         <p id="desktop-last-device" class="desktop-subtle">最近实际设备：尚未生成</p><p class="desktop-subtle">CUDA 需要兼容的 NVIDIA 显卡和驱动。没有可用显卡时可选择 CPU；生成期间不能更换设备。</p>
       </section>
-      <section class="desktop-optional-models" aria-labelledby="desktop-optional-models-title"><div class="desktop-section-heading"><div><h3 id="desktop-optional-models-title">对比试听模型</h3><p class="desktop-subtle">按需下载。每种模型独立管理，不会自动下载。</p></div></div><div id="desktop-optional-model-list"></div></section>
       <p id="desktop-model-error" class="desktop-error" role="alert" hidden></p>
     </div><div class="modal-footer desktop-dialog-footer"><span class="desktop-subtle">下载可暂停，重新开始会保留已下载部分。</span><button class="button" data-desktop-close>返回工作台</button></div>
   </dialog>
@@ -64,6 +61,11 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
       <div class="desktop-workdir"><div><span class="eyebrow">本地工作目录</span><p id="desktop-workdir" class="desktop-path">正在读取…</p></div><button class="button" id="desktop-open-folder">${svg('folder')}打开文件夹</button></div>
     </div><div class="modal-footer desktop-dialog-footer"><span class="desktop-subtle">原作品会保留，可随时回来继续创作。</span><button class="button" data-desktop-close>返回工作台</button></div>
   </dialog>`;
+  const storage = document.createElement('dialog');
+  storage.id = 'desktop-storage'; storage.className = 'modal desktop-dialog'; storage.setAttribute('aria-labelledby', 'desktop-storage-title');
+  const storageFields = [['workspace','作品数据','台本、人物参考音、试听、生成音频及缓存'],['models','语音模型','配音权重及原生模型运行库'],['browser','界面数据','WebView 本地配置与缓存'],['logs','运行日志','软件运行记录']];
+  storage.innerHTML = `<div class="modal-header"><h2 id="desktop-storage-title">存储设置</h2><button class="icon-button" data-desktop-close aria-label="关闭存储设置">${svg('close')}</button></div><div class="desktop-dialog-body"><p class="desktop-description">保存后重启生效。作品目录可使用空文件夹或已有工作室书库；界面数据和日志的新目录须为空。已有模型的目录会直接使用；空模型目录会复制现有模型。旧目录保留。</p><div class="desktop-storage-fields">${storageFields.map(([id,label,help]) => `<label for="desktop-path-${id}"><strong>${label}</strong><span class="desktop-subtle">${help}</span><div class="desktop-storage-input"><input id="desktop-path-${id}" type="text" autocomplete="off" spellcheck="false"><button class="button" type="button" data-pick-path="${id}" aria-label="选择${label}目录">选择文件夹</button></div></label>`).join('')}</div><p id="desktop-storage-pending" class="desktop-subtle" role="status"></p><p id="desktop-storage-error" class="desktop-error" role="alert" hidden></p></div><div class="modal-footer"><button class="button" data-desktop-close>取消</button><button class="button" id="desktop-storage-cancel" hidden>取消待生效设置</button><button class="button primary" id="desktop-storage-save">保存目录设置</button></div>`;
+  host.append(storage);
   document.body.append(host);
   const bookWorkspace = document.createElement('section');
   bookWorkspace.id = 'desktop-book-workspace';
@@ -89,16 +91,14 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
         <button class="button primary" id="desktop-batch-start">开始整书配音</button>
         <button class="button primary" id="desktop-batch-review" hidden>确认声线并继续</button>
         <button class="button" id="desktop-batch-stop" hidden>本章完成后暂停</button></div></div>
-    <section id="desktop-comparison" class="desktop-comparison" aria-labelledby="desktop-comparison-title" hidden>
-      <header class="desktop-comparison-header"><div><span class="eyebrow">固定样本 · 三句原文</span><h3 id="desktop-comparison-title">多模型对比试听</h3><p class="desktop-subtle" id="desktop-comparison-chapter"></p></div><button class="button subtle desktop-small" id="desktop-comparison-reload">重新载入试听</button></header>
-      <p class="desktop-comparison-note">使用作品中已有的真实台词和人物声线。试听独立生成，不会切换当前章节或影响工作台播放。</p>
-      <fieldset class="desktop-comparison-models"><legend>选择已就绪模型</legend><div id="desktop-comparison-model-list"></div></fieldset>
-      <div id="desktop-comparison-lines" class="desktop-comparison-lines"></div>
-      <div class="desktop-comparison-actions"><button class="button primary" id="desktop-comparison-start">按顺序生成三句试听</button><button class="button" id="desktop-comparison-stop" hidden>停止试听</button><span id="desktop-comparison-status" class="desktop-subtle" role="status"></span></div>
-      <p id="desktop-comparison-error" class="desktop-error" role="alert" hidden></p>
-    </section>
     <p id="desktop-workspace-error" class="desktop-error" role="alert" hidden></p>`;
   document.querySelector('#workspace').prepend(bookWorkspace);
+  const audition = document.createElement('section');
+  audition.id = 'desktop-comparison';
+  audition.className = 'desktop-audition';
+  audition.setAttribute('aria-label', '台词试听');
+  audition.innerHTML = `<div class="desktop-audition-bar"><div><strong>台词试听</strong><span id="desktop-comparison-chapter" class="desktop-subtle"></span></div><button class="button" id="desktop-comparison-start">试听选中台词</button><button class="button" id="desktop-comparison-stop" hidden>停止试听</button><button class="button subtle" id="desktop-comparison-reload">刷新台词</button></div><p id="desktop-comparison-status" class="desktop-subtle" role="status"></p><div id="desktop-comparison-lines" class="desktop-comparison-lines"></div><p id="desktop-comparison-error" class="desktop-error" role="alert" hidden></p>`;
+  document.querySelector('#script-lines').before(audition);
   const announcement = document.createElement('p');
   announcement.id = 'desktop-announcement';
   announcement.className = 'desktop-announcement';
@@ -112,14 +112,14 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     clearTimeout(announcementTimer);
     announcementTimer = setTimeout(() => announcement.classList.remove('visible'), 6000);
   };
-  const $ = selector => host.querySelector(selector) || tools.querySelector(selector) || bookWorkspace.querySelector(selector);
+  const $ = selector => host.querySelector(selector) || tools.querySelector(selector) || bookWorkspace.querySelector(selector) || audition.querySelector(selector);
   const modelDialog = $('#desktop-models'), bookDialog = $('#desktop-books');
   let status = null, actionPending = false, needsLoad = false, pollTimer, requestSerial = 0, first = true;
-  let booksKey = '';
+  let booksKey = '', castPanel = null;
   let statusError = false;
   let comparisonAnchors = null, comparisonBook = '', comparisonLoading = false, comparisonError = '';
-  const comparisonSelection = new Set();
-  let comparisonSelectionInitialized = false, comparisonModelKey = '', comparisonLinesKey = '';
+  let comparisonLinesKey = '', auditionKey = '';
+  const auditionSelection = () => getAuditionSelection?.() || {chapterId: activeChapterId(), lineIds: []};
   const rangeDrafts = new Map();
   let rangeViewKey = '';
   const rangeStorageKey = bookId => `airead.batch-range:${status?.workdir || ''}:${bookId}`;
@@ -242,7 +242,7 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     }
     const selected = supported.get(select.value);
     const help = document.querySelector('#model-help'), footer = document.querySelector('#footer-model');
-    const helpText = selected ? `使用本机 ${selected} 合成。对比试听可选择多个已就绪模型分别生成。` : '请先在「本地模型」中下载并校验可用模型。';
+    const helpText = selected ? `使用本机 ${selected} 合成。点击台词后可先试听，再生成正片。` : '请先在「本地模型」中下载并校验可用模型。';
     if (help && help.textContent !== helpText) help.textContent = helpText;
     const footerText = selected ? `${selected} · 本机配音` : '尚无可用模型';
     if (footer && footer.textContent !== footerText) footer.textContent = footerText;
@@ -255,7 +255,7 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     const list = $('#desktop-optional-model-list');
     if (!list) return;
     const fragment = document.createDocumentFragment();
-    for (const model of comparisonModels.filter(item => item.id !== 'qwen3')) {
+    for (const model of comparisonModels) {
       const state = desktopModelState(model.id) || {};
       const phase = state.phase || (state.ready ? 'ready' : 'missing');
       const ready = state.ready === true;
@@ -264,13 +264,14 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
       row.className = 'desktop-optional-model';
       const copy = document.createElement('div'), title = document.createElement('strong'), detail = document.createElement('span');
       title.textContent = model.label;
-      const amount = Number(state.total) > 0 ? ` · ${bytes(state.done)} / ${bytes(state.total)}` : '';
-      detail.textContent = `${modelPhaseLabel(phase)}${amount}${state.message ? ` · ${state.message}` : ''}`;
+      const total = Number(state.total_bytes ?? state.total) || 0, done = Number(state.downloaded_bytes ?? state.done) || 0;
+      const amount = total > 0 ? ` · ${bytes(done)} / ${bytes(total)}` : '';
+      detail.textContent = `${modelPhaseLabel(phase)}${amount}${state.error || state.message ? ` · ${state.error || state.message}` : ''}`;
       detail.className = 'desktop-subtle';
       copy.append(title, detail);
       const progress = document.createElement('progress');
-      progress.max = Math.max(1, Number(state.total) || 1);
-      progress.value = ready ? progress.max : Math.min(progress.max, Math.max(0, Number(state.done) || 0));
+      progress.max = Math.max(1, total);
+      progress.value = ready ? progress.max : Math.min(progress.max, Math.max(0, done));
       progress.setAttribute('aria-label', `${model.label}下载进度`);
       const controls = document.createElement('div');
       controls.className = 'desktop-optional-model-actions';
@@ -278,7 +279,7 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
       button.className = ready ? 'button' : 'button subtle';
       button.textContent = ready ? '已就绪' : working ? '暂停下载' : ['cancelled', 'error'].includes(phase) || Number(state.done) > 0 ? '继续下载' : '下载模型';
       button.disabled = ready || actionPending || !!status.busy;
-      button.onclick = () => action(working ? '/desktop/models/cancel' : '/desktop/models/start', {model: model.id});
+      button.onclick = () => action(working ? '/desktop/models/cancel' : '/desktop/models/start', model.id === 'qwen3' ? {} : {model: model.id});
       if (working) button.textContent = '暂停下载';
       controls.append(button);
       row.append(copy, progress, controls);
@@ -287,119 +288,67 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     list.replaceChildren(fragment);
   }
   async function loadComparison(force = false) {
-    const bookId = status?.active;
-    if (!bookId || bookId === 'draft' || !loadedBookMatches(bookId) || needsLoad || comparisonLoading) return;
-    if (!force && comparisonBook === bookId && comparisonAnchors) return;
+    const bookId = status?.active, selection = auditionSelection();
+    if (!bookId || !loadedBookMatches(bookId) || needsLoad || comparisonLoading || !selection.lineIds.length) return;
+    if (!force && comparisonAnchors) return;
     comparisonLoading = true;
     comparisonBook = bookId;
     comparisonError = '';
+    const key = JSON.stringify([bookId, selection]);
     renderComparison();
     try {
-      const response = await fetch('/desktop/comparison', {credentials: 'same-origin', signal: AbortSignal.timeout(30000), headers: {'X-AIRead-Book': bookId}});
+      const query = new URLSearchParams({chapterId: selection.chapterId || '', lineIds: selection.lineIds.join(',')});
+      const response = await fetch(`/desktop/comparison?${query}`, {credentials: 'same-origin', signal: AbortSignal.timeout(30000), headers: {'X-AIRead-Book': bookId}});
       const result = await response.json();
       if (!response.ok) throw new Error(typeof result.error === 'string' ? result.error : `载入失败（${response.status}）`);
-      if (status?.active === bookId && loadedBookMatches(bookId)) comparisonAnchors = result;
+      if (key === JSON.stringify([status?.active, auditionSelection()]) && loadedBookMatches(bookId)) comparisonAnchors = result;
     } catch (exc) {
-      if (status?.active === bookId) comparisonError = exc.message || '无法载入试听台词。';
+      if (key === JSON.stringify([status?.active, auditionSelection()])) comparisonError = exc.message || '无法载入试听台词。';
     } finally {
       comparisonLoading = false;
       renderComparison();
     }
   }
   function renderComparison() {
-    const section = $('#desktop-comparison');
-    if (!section) return;
-    const bookId = status?.active;
-    section.hidden = !bookId || bookId === 'draft' || !loadedBookMatches(bookId);
-    if (section.hidden) return;
-    if (comparisonBook !== bookId) {
-      comparisonBook = bookId;
+    const bookId = status?.active, selection = auditionSelection();
+    const key = JSON.stringify([bookId, selection]);
+    if (key !== auditionKey) {
+      auditionKey = key;
       comparisonAnchors = null;
       comparisonError = '';
-      comparisonSelection.clear();
-      comparisonSelectionInitialized = false;
-      comparisonModelKey = '';
-      comparisonLinesKey = '';
     }
-    if (!comparisonAnchors && !comparisonLoading && !comparisonError) loadComparison();
-    const anchors = comparisonAnchors;
-    const lines = Array.isArray(anchors?.lines) ? anchors.lines : [];
-    const anchorsValid = lines.length === 3 && lines.every(line => line?.id && line?.text && line?.roleId && line.ready === true && !line.error && !line.qualityError) && !anchors?.reason;
-    const readyModels = comparisonModels.filter(model => desktopModelState(model.id)?.ready === true);
-    if (anchors && !comparisonSelectionInitialized) {
-      comparisonSelection.clear();
-      readyModels.forEach(model => comparisonSelection.add(model.id));
-      comparisonSelectionInitialized = true;
-      comparisonModelKey = '';
-    }
-    $('#desktop-comparison-chapter').textContent = anchors?.chapter ? `${anchors.chapter} · ${lines.length} 句精选台词` : comparisonLoading ? '正在载入真实台词…' : '等待载入试听台词';
-    const modelList = $('#desktop-comparison-model-list');
-    const runState = status.comparison?.bookId === bookId ? status.comparison : null;
-    const stale = !!runState && !!anchors?.signature && runState.signature !== anchors.signature;
-    const modelKey = JSON.stringify([comparisonModels.map(model => [model.id, desktopModelState(model.id)?.ready === true]), actionPending, status.busy, runState?.phase === 'running']);
-    if (modelKey !== comparisonModelKey) {
-      comparisonModelKey = modelKey;
-      const modelFragment = document.createDocumentFragment();
-      for (const model of comparisonModels) {
-        const ready = desktopModelState(model.id)?.ready === true;
-        const label = document.createElement('label'), input = document.createElement('input'), text = document.createElement('span');
-        input.type = 'checkbox'; input.value = model.id; input.checked = ready && comparisonSelection.has(model.id); input.disabled = !ready || actionPending || status.busy || runState?.phase === 'running';
-        input.onchange = () => {
-          input.checked ? comparisonSelection.add(model.id) : comparisonSelection.delete(model.id);
-          $('#desktop-comparison-start').disabled = actionPending || needsLoad || statusError || status.busy || comparisonLoading || !!comparisonError || !anchorsValid || !comparisonSelection.size || readyModels.length === 0 || runState?.phase === 'running';
-        };
-        text.textContent = `${model.label}${ready ? '' : ' · 未就绪'}`;
-        label.append(input, text); modelFragment.append(label);
+    const model = document.querySelector('#model-select')?.value;
+    const label = comparisonModels.find(item => item.id === model)?.label || model || '模型未就绪';
+    const run = status?.comparison;
+    const matching = run?.bookId === bookId && (run.chapterId || '') === (selection.chapterId || '') && JSON.stringify(run.lineIds || []) === JSON.stringify(selection.lineIds);
+    const running = run?.phase === 'running';
+    $('#desktop-comparison-chapter').textContent = ` · ${label} · ${selection.lineIds.length ? '已选中 '+selection.lineIds.length+'句' : '先点击一条台词'}`;
+    const blocked = actionPending || needsLoad || statusError || !loadedBookMatches(bookId) || status?.busy || comparisonLoading;
+    $('#desktop-comparison-start').disabled = blocked || !selection.lineIds.length || desktopModelState(model)?.ready !== true;
+    $('#desktop-comparison-reload').disabled = blocked || !selection.lineIds.length;
+    $('#desktop-comparison-stop').hidden = !matching || !running;
+    $('#desktop-comparison-stop').disabled = actionPending || run?.stopRequested;
+    $('#desktop-comparison-status').textContent = comparisonLoading ? '正在载入台词…' : matching ? run.message || (run.phase === 'done' ? '试听完成，可回听或更换模型再次试听。' : '') : '使用上方所选模型试听，试听完成后可继续编辑和生成。';
+    $('#desktop-comparison-error').hidden = !comparisonError;
+    $('#desktop-comparison-error').textContent = comparisonError;
+    const runs = matching ? run.runs || [] : [];
+    const linesKey = JSON.stringify(runs.map(r => [r.lineId,r.model,r.status,r.url,r.error]));
+    if (comparisonLinesKey === linesKey) return;
+    comparisonLinesKey = linesKey;
+    const fragment = document.createDocumentFragment();
+    for (const result of runs) {
+      const row = document.createElement('div'); row.className = 'desktop-comparison-result';
+      const name = comparisonModels.find(item => item.id === result.model)?.label || result.model;
+      const text = document.createElement('span'); text.textContent = `${name} · ${{queued:'排队中',running:'生成中',done:'已完成',error:'失败',skipped:'已跳过'}[result.status] || result.status}`;
+      row.append(text);
+      if (result.status === 'done' && result.url) {
+        const audio = document.createElement('audio'); audio.controls = true; audio.preload = 'none'; audio.src = result.url; audio.setAttribute('aria-label', `${name} 台词试听`); row.append(audio);
+      } else if (result.error) {
+        const detail = document.createElement('span'); detail.textContent = result.error; row.append(detail);
       }
-      modelList.replaceChildren(modelFragment);
+      fragment.append(row);
     }
-    const runByLine = new Map();
-    for (const run of runState?.runs || []) {
-      if (!runByLine.has(run.lineId)) runByLine.set(run.lineId, []);
-      runByLine.get(run.lineId).push(run);
-    }
-    const runsKey = (runState?.runs || []).map(run => [run.lineId, run.model, run.status, run.url || '', run.error || '']);
-    const linesKey = JSON.stringify([anchors?.signature || anchors?.chapterId || '', runsKey, stale, lines]);
-    if (linesKey !== comparisonLinesKey) {
-      comparisonLinesKey = linesKey;
-      const lineFragment = document.createDocumentFragment();
-      for (const [index, line] of lines.entries()) {
-      const card = document.createElement('article'); card.className = 'desktop-comparison-line';
-      const heading = document.createElement('div'); heading.className = 'desktop-comparison-line-heading';
-      const number = document.createElement('strong'); number.textContent = `0${index + 1}`;
-      const who = document.createElement('span'); who.textContent = `${line.roleName || line.roleId || '角色'}${line.label ? ` · ${line.label}` : ''}`;
-      heading.append(number, who);
-      const quote = document.createElement('p'); quote.textContent = line.text || '';
-      const direction = document.createElement('p'); direction.className = 'desktop-comparison-direction'; direction.textContent = line.direction || '按角色原有演绎';
-      card.append(heading, quote, direction);
-      const outputs = document.createElement('div'); outputs.className = 'desktop-comparison-results';
-      for (const model of comparisonModels) {
-        const run = (runByLine.get(line.id) || []).find(item => item.model === model.id);
-        if (!run) continue;
-        const resultRow = document.createElement('div'); resultRow.className = 'desktop-comparison-result';
-        const resultLabel = document.createElement('span'); resultLabel.textContent = `${model.label} · ${({queued: '排队中', running: '生成中', done: '已完成', error: '失败', skipped: '已跳过'})[run.status] || run.status}`;
-        resultRow.append(resultLabel);
-        if (run.status === 'done' && run.url) {
-          const player = document.createElement('audio'); player.controls = true; player.preload = 'none'; player.src = run.url; player.setAttribute('aria-label', `${model.label} · ${line.roleName || '台词'}试听`); resultRow.append(player);
-        } else if (run.error) {
-          const detail = document.createElement('span'); detail.className = 'desktop-comparison-error-text'; detail.textContent = run.error; resultRow.append(detail);
-        }
-        outputs.append(resultRow);
-      }
-        card.append(outputs); lineFragment.append(card);
-      }
-      $('#desktop-comparison-lines').replaceChildren(lineFragment);
-    }
-    $('#desktop-comparison-error').hidden = !comparisonError && anchorsValid;
-    $('#desktop-comparison-error').textContent = comparisonError || (!anchorsValid && anchors ? anchors.reason || '当前作品没有可用的三句高质量试听台词。' : '');
-    $('#desktop-comparison-status').textContent = stale ? '以上结果来自上次台本试听；请重新生成以匹配当前台词。' : runState?.message || (runState?.phase === 'done' ? '三句试听已完成，可逐句播放。' : '');
-    const running = runState?.phase === 'running';
-    $('#desktop-comparison-start').disabled = actionPending || needsLoad || statusError || status.busy || comparisonLoading || !!comparisonError || !anchorsValid || !comparisonSelection.size || readyModels.length === 0 || running;
-    $('#desktop-comparison-start').textContent = stale ? '重新生成当前台词试听' : '按顺序生成三句试听';
-    $('#desktop-comparison-stop').hidden = !running;
-    $('#desktop-comparison-stop').disabled = actionPending || !!runState?.stopRequested;
-    $('#desktop-comparison-reload').disabled = actionPending || comparisonLoading || status.busy;
-    if (comparisonLoading) $('#desktop-comparison-status').textContent = '正在载入固定试听台词…';
+    $('#desktop-comparison-lines').replaceChildren(fragment);
   }
   const modelCopyObserver = new MutationObserver(desktopModelCopy);
   for (const selector of ['#model-select', '#model-help', '#footer-model']) {
@@ -432,7 +381,7 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     if (dialog === bookDialog && (actionPending || needsLoad)) return;
     dialog.close();
   };
-  for (const dialog of [modelDialog, bookDialog]) {
+  for (const dialog of [modelDialog, bookDialog, storage]) {
     dialog.querySelectorAll('[data-desktop-close]').forEach(button => button.onclick = () => close(dialog));
     dialog.addEventListener('cancel', event => {
       if (dialog === bookDialog && (actionPending || needsLoad)) event.preventDefault();
@@ -442,6 +391,50 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
   $('#desktop-books-open').onclick = () => show(bookDialog);
   $('#desktop-switch-book').onclick = () => show(bookDialog);
 
+  $('#desktop-storage-open').onclick = () => {
+    const paths = status?.storage?.pendingPaths || status?.storage?.paths || {};
+    for (const [id] of storageFields) $(`#desktop-path-${id}`).value = paths[id] || '';
+    $('#desktop-storage-pending').textContent = status?.storage?.pendingRestart ? '已保存新目录，重启软件后生效。' : '';
+    error(status?.storage?.error || '', 'storage');
+    $('#desktop-storage-cancel').hidden = !status?.storage?.pendingRestart;
+    show(storage);
+  };
+  for (const button of storage.querySelectorAll('[data-pick-path]')) button.onclick = async () => {
+    if (actionPending || status?.busy) return;
+    const field = $(`#desktop-path-${button.dataset.pickPath}`);
+    button.disabled = true;
+    try {
+      const response = await fetch('/desktop/storage/pick', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json','X-AIRead-Book':getLoadedBookId?.() || ''}, body:JSON.stringify({current:field.value})});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || '文件夹选择失败');
+      if (result.path) field.value = result.path;
+    } catch (exc) { error(exc.message,'storage'); }
+    finally { button.disabled = false; }
+  };
+  $('#desktop-storage-cancel').onclick = async () => {
+    if (actionPending || status?.busy) return;
+    actionPending = true; error('', 'storage'); render();
+    try {
+      await request('/desktop/storage', {paths:null});
+      for (const [id] of storageFields) $(`#desktop-path-${id}`).value = status?.storage?.paths?.[id] || '';
+      $('#desktop-storage-pending').textContent = '已取消，继续使用当前目录。';
+      $('#desktop-storage-cancel').hidden = true;
+    } catch (exc) {error(exc.message, 'storage');}
+    finally {actionPending = false; render();}
+  };
+  $('#desktop-storage-save').onclick = async () => {
+    if (actionPending || status?.busy) return;
+    actionPending = true; error('', 'storage'); $('#desktop-storage-save').disabled = true;
+    try {
+      if (!await save()) throw new Error('请先保存当前编辑后再修改存储设置。');
+      const paths = Object.fromEntries(storageFields.map(([id])=>[id,$(`#desktop-path-${id}`).value.trim()]));
+      if (Object.values(paths).some(path=>!path)) throw new Error('请为每类数据选择目录。');
+      await request('/desktop/storage', {paths});
+      $('#desktop-storage-pending').textContent = '目录已保存。关闭并重新启动软件后迁移数据并生效。';
+      $('#desktop-storage-cancel').hidden = false;
+    } catch (exc) { error(exc.message, 'storage'); }
+    finally { actionPending = false; $('#desktop-storage-save').disabled = false; render(); }
+  };
   async function request(path, body, raw = false) {
     const ticket = ++requestSerial;
     const response = await fetch(path, {
@@ -465,39 +458,12 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
   }
   function render() {
     if (!status) return;
-    const model = status.models || {}, phase = model.phase || 'missing';
-    const working = workingPhases.has(phase), ready = phase === 'ready' && model.ready !== false;
-    const qwenOption = document.querySelector('#model-select option[value="qwen3"]');
-    if (qwenOption) {
-      qwenOption.disabled = !ready;
-      const label = `Qwen3 全角色 · 本机${ready ? '' : ' · 未就绪'}`;
-      if (qwenOption.textContent !== label) qwenOption.textContent = label;
-    }
-    const progress = Math.min(1, Math.max(0, Number(model.progress) || 0));
-    $('#desktop-model-phase').textContent = phaseLabels[phase] || phase;
-    $('#desktop-model-phase').dataset.phase = phase;
-    $('#desktop-model-progress').value = progress;
+    $('#desktop-storage-open').disabled = actionPending || needsLoad || !!status.busy;
+    for (const field of storage.querySelectorAll('input, button')) field.disabled = actionPending || !!status.busy;
     renderOptionalModels();
     desktopModelCopy();
-    $('#desktop-progress-number').textContent = `${Math.round(progress * 100)}%`;
-    $('#desktop-progress-bytes').textContent = `${bytes(model.downloaded_bytes)} / ${bytes(model.total_bytes)}`;
-    $('#desktop-current-file').textContent = model.current_file || (ready ? '文件校验通过，可以开始配音。' : '模型仅需下载一次，之后可离线使用。');
-    $('#desktop-source').textContent = model.source ? `来源：${model.source}` : '';
-    const files = document.createDocumentFragment();
-    for (const file of model.files || []) {
-      const row = document.createElement('li');
-      const name = document.createElement('span'), detail = document.createElement('span');
-      name.textContent = file.name;
-      detail.textContent = file.verified ? '已校验' : `${bytes(file.downloaded_bytes)} / ${bytes(file.size)}`;
-      detail.className = file.verified ? 'desktop-verified' : 'desktop-subtle';
-      row.append(name, detail);
-      files.append(row);
-    }
-    $('#desktop-model-files').replaceChildren(files);
-    $('#desktop-model-start').textContent = ready ? '模型已就绪' : ['cancelled', 'error'].includes(phase) || model.downloaded_bytes > 0 ? '继续下载并校验' : '下载本地模型';
-    $('#desktop-model-start').disabled = actionPending || working || ready || status.busy;
-    $('#desktop-model-cancel').hidden = !working;
-    $('#desktop-model-cancel').disabled = actionPending;
+    const anyReady = comparisonModels.some(model => desktopModelState(model.id)?.ready);
+    const phase = anyReady ? 'ready' : comparisonModels.some(model => workingPhases.has(desktopModelState(model.id)?.phase)) ? 'downloading' : 'missing';
     if (document.activeElement !== $('#desktop-device')) $('#desktop-device').value = status.device || 'auto';
     $('#desktop-device').disabled = actionPending || status.busy;
     $('#desktop-last-device').textContent = `最近实际设备：${status.lastDevice || '尚未生成或运行时尚未报告'}`;
@@ -505,13 +471,12 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     dot.dataset.phase = phase;
     $('#desktop-models-open').setAttribute('aria-label', `本地模型，${phaseLabels[phase] || phase}`);
     $('#desktop-models-open').title = `本地模型 · ${phaseLabels[phase] || phase}`;
-    if (model.error) error(model.error, 'model');
     $('#desktop-workdir').textContent = status.workdir || '未设置工作目录';
     $('#desktop-books-busy').hidden = !status.busy;
     const selectedModel = document.querySelector('#model-select')?.value || 'qwen3';
     renderBookWorkspace(desktopModelState(selectedModel)?.ready === true);
     $('#desktop-book-count').textContent = `${(status.books || []).length} 部`;
-    const nextBooksKey = JSON.stringify([status.active, status.books]);
+    const nextBooksKey = JSON.stringify([status.active, status.books, status.pendingBookDeletes]);
     if (nextBooksKey !== booksKey) {
       booksKey = nextBooksKey;
       const list = document.createDocumentFragment();
@@ -531,23 +496,36 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
         open.dataset.bookId = book.id;
         open.textContent = book.id === status.active ? '返回工作台' : '打开作品';
         open.onclick = () => book.id === status.active ? bookDialog.close() : switchBook('/desktop/books/open', {id: book.id});
-        row.append(info, open);
+        const remove = document.createElement('button');
+        remove.className = 'button desktop-delete-book';
+        remove.dataset.deleteBookId = book.id;
+        remove.textContent = '删除';
+        remove.setAttribute('aria-label', `删除作品《${book.title || '未命名作品'}》`);
+        remove.onclick = () => deleteBook(book);
+        row.append(info, open, remove);
         list.append(row);
       }
-      if (!(status.books || []).length) {
+      for (const book of status.pendingBookDeletes || []) {
+        const row = document.createElement('li'), caption = document.createElement('span'), retry = document.createElement('button');
+        caption.textContent = `《${book.title}》删除未完成`;
+        retry.className = 'button desktop-delete-book'; retry.textContent = '重试删除'; retry.dataset.deleteBookId = book.id;
+        retry.onclick = () => deleteBook(book); row.append(caption,retry); list.append(row);
+      }
+      if (!(status.books || []).length && !(status.pendingBookDeletes || []).length) {
         const empty = document.createElement('li');
         empty.textContent = '还没有作品，导入一本书开始创作。';
         list.append(empty);
       }
       $('#desktop-book-list').replaceChildren(list);
     }
-    for (const button of host.querySelectorAll('[data-book-id], #desktop-book-import, #desktop-package-import')) {
+    for (const button of host.querySelectorAll('[data-book-id], [data-delete-book-id], #desktop-book-import, #desktop-package-import')) {
       button.disabled = actionPending || needsLoad || status.busy;
     }
     for (const button of bookDialog.querySelectorAll('[data-desktop-close]')) button.disabled = actionPending || needsLoad;
     $('#desktop-reload-book').hidden = !needsLoad;
     $('#desktop-reload-book').disabled = actionPending;
     renderComparison();
+    castPanel?.update(status);
   }
   function renderBookWorkspace(ready) {
     const book = status.activeBook || status.books?.find(item => item.id === status.active) || {};
@@ -616,7 +594,7 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
       await request('/desktop/status');
       if (first) {
         first = false;
-        if (status?.models?.phase !== 'ready' && !document.querySelector('dialog[open]')) modelDialog.showModal();
+        if (!comparisonModels.some(model => desktopModelState(model.id)?.ready) && !document.querySelector('dialog[open]')) modelDialog.showModal();
       }
       if (statusError) error('', 'workspace');
       statusError = false;
@@ -637,6 +615,19 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
       if (target !== 'model' || !result.models?.error) error('', target);
     }
     catch (exc) { error(exc.message, target); }
+    finally { actionPending = false; render(); }
+  }
+  async function deleteBook(book) {
+    if (actionPending || needsLoad || status?.busy) return;
+    const title = book.title || '未命名作品';
+    if (!await ask(`删除《${title}》？`, '将永久删除本机这部作品的台本、人物参考音、试听与生成音频。导入时使用的外部原始文件仍可重新导入。', '删除这部作品')) return;
+    actionPending = true; error('', 'books'); render();
+    try {
+      await request('/desktop/books/delete', {bookId: book.id, confirmTitle: title});
+      booksKey = '';
+      if (getLoadedBookId() === book.id) { needsLoad = true; await reloadBook(); }
+      $('#desktop-books-message').textContent = `已删除《${title}》。`;
+    } catch (exc) { error(exc.message, 'books'); }
     finally { actionPending = false; render(); }
   }
   async function reloadBook() {
@@ -679,12 +670,7 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     catch (exc) { error(exc.message, 'books'); }
     finally { actionPending = false; render(); }
   };
-  $('#desktop-model-start').onclick = () => action('/desktop/models/start');
-  $('#desktop-model-cancel').onclick = () => action('/desktop/models/cancel');
-  $('#desktop-model-refresh').onclick = async () => {
-    error('', 'model');
-    await refresh();
-  };
+  $('#desktop-model-refresh').onclick = refresh;
   $('#desktop-device').onchange = () => action('/desktop/device', {device: $('#desktop-device').value});
   $('#desktop-comparison-reload').onclick = async () => {
     comparisonError = '';
@@ -693,7 +679,7 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
   };
   $('#desktop-comparison-start').onclick = async () => {
     const bookId = status?.active;
-    if (actionPending || status?.busy || statusError || !bookId || !comparisonAnchors) return;
+    if (actionPending || status?.busy || statusError || !bookId) return;
     actionPending = true;
     comparisonError = '';
     error('', 'workspace');
@@ -705,12 +691,15 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
       await loadComparison(true);
       if (comparisonError) throw new Error(comparisonError);
       const lines = comparisonAnchors?.lines || [];
-      if (comparisonAnchors?.reason || lines.length !== 3 || lines.some(line => !line.id || !line.text || !line.roleId || line.ready !== true || line.error || line.qualityError))
-        throw new Error(comparisonAnchors?.reason || '当前作品没有可用的三句高质量试听台词。');
-      const models = comparisonModels.filter(model => comparisonSelection.has(model.id) && desktopModelState(model.id)?.ready === true).map(model => model.id);
+      if (comparisonAnchors?.reason || !lines.length || lines.some(line => !line.id || !line.text || !line.roleId || line.ready !== true || line.error || line.qualityError))
+        throw new Error(comparisonAnchors?.reason || '选中台词缺少可用声线，请先确认人物声线。');
+      const selected = document.querySelector('#model-select')?.value;
+      const models = desktopModelState(selected)?.ready ? [selected] : [];
       if (!models.length) throw new Error('请至少选择一个已就绪模型。');
       assertBook(bookId);
-      await request('/desktop/comparison/start', {bookId, models});
+      const selection = auditionSelection();
+      if (!selection.lineIds.length) throw new Error('请先点击要试听的台词。');
+      await request('/desktop/comparison/start', {bookId, models, ...selection});
       assertBook(bookId);
     } catch (exc) {
       comparisonError = exc.message || '试听未能开始。';
@@ -795,11 +784,16 @@ export async function mount({save, loadState, openChapter, activeChapterId, open
     if (!file.size || file.size > packageImportLimit) return error('文件不能为空，大小上限为 256 MiB。', 'books');
     switchBook(`/desktop/books/import?name=${encodeURIComponent(file.name)}`, file, true);
   };
+  const {mountCast} = await import('/desktop/cast.js');
+  castPanel = mountCast({save,ask,getSelectedSample:auditionSelection,getBookId:()=>status?.active,getModel:()=>document.querySelector('#model-select')?.value,
+    getRange:scope=>scope==='all'?null:scope==='chapter'?(activeChapterId()?{startChapterId:activeChapterId(),endChapterId:activeChapterId()}:undefined):rangeSelection().valid?rangeSelection().range:undefined,
+    busy:()=>actionPending||needsLoad||statusError||status?.busy,refresh});
   const poll = async () => {
     await refresh();
     pollTimer = setTimeout(poll, workingPhases.has(status?.models?.phase) || status?.busy || status?.comparison?.phase === 'running' ? 1000 : 5000);
   };
   window.addEventListener('airead:catalog-changed', render);
+  window.addEventListener('airead:line-selected', renderComparison);
   window.addEventListener('pagehide', () => { clearTimeout(pollTimer); clearTimeout(announcementTimer); modelCopyObserver.disconnect(); }, {once: true});
   await poll();
 }

@@ -80,8 +80,8 @@ class ComparisonTests(unittest.TestCase):
         before = copy.deepcopy(self.studio.store["state"])
         self.comp.start(self.key, list(MODELS))
         s = self.wait()
-        self.assertEqual((s["phase"], len(s["runs"])), ("done", 12), s)
-        self.assertEqual(len({row["url"] for row in s["runs"]}), 12)
+        self.assertEqual((s["phase"], len(s["runs"])), ("done", len(MODELS) * len(SAMPLES)), s)
+        self.assertEqual(len({row["url"] for row in s["runs"]}), len(MODELS) * len(SAMPLES))
         self.assertEqual(self.calls, [(m, spec[0]) for m in MODELS for spec in SAMPLES])
         self.assertEqual(self.studio.store["state"], before)
         self.assertEqual(self.studio.store["library"]["activeChapterId"], "first")
@@ -89,8 +89,8 @@ class ComparisonTests(unittest.TestCase):
         self.assertFalse(self.studio.store["voiceApprovals"])
         self.assertEqual(Comparison(self.work, lambda _: True).status()["runs"], s["runs"])
         self.comp.start(self.key, ["cosyvoice3"])
-        self.assertEqual(len(self.wait()["runs"]), 12)
-        self.assertEqual(len(self.calls), 15)
+        self.assertEqual(len(self.wait()["runs"]), len(MODELS) * len(SAMPLES))
+        self.assertEqual(len(self.calls), (len(MODELS) + 1) * len(SAMPLES))
 
     def test_stop_finishes_one_and_missing_or_unready_never_starts(self):
         for key, models in ((self.key, []), ("other", ["qwen3"]), (self.key, ["unknown"])):
@@ -110,6 +110,27 @@ class ComparisonTests(unittest.TestCase):
         marker.unlink()
         with self.assertRaisesRegex(APIError, "参考音"):
             self.comp.start(self.key, ["indextts25"])
+
+    def test_audition_current_script_line_and_restore_result(self):
+        state, _ = self.studio._read_chapter("first")
+        line = state["lines"][0]
+        selected = self.comp.selection("first", [line["id"]])
+        self.assertEqual([item["text"] for item in selected["lines"]], [line["text"]])
+        before = copy.deepcopy(self.studio.store["state"])
+        self.comp.start(self.key, ["cosyvoice3"], chapter_id="first", line_ids=[line["id"]])
+        result = self.wait()
+        self.assertEqual(result["phase"], "done", result)
+        self.assertEqual(result["chapterId"], "first")
+        self.assertEqual(result["lineIds"], [line["id"]])
+        self.assertEqual(self.calls, [("cosyvoice3", line["id"])])
+        self.assertEqual(self.studio.store["state"], before)
+        self.assertEqual(Comparison(self.work, lambda _: True).status()["runs"], result["runs"])
+
+    def test_invalid_selection_does_not_queue_a_job(self):
+        for line_ids in ([], ["missing"], [SAMPLES[0][0]] * 2, list(range(13))):
+            with self.subTest(line_ids=line_ids), self.assertRaises(APIError):
+                self.comp.start(self.key, ["cosyvoice3"], chapter_id="first", line_ids=line_ids)
+        self.assertFalse(self.calls)
 
     def test_errors_have_no_audio_and_subset_recovers(self):
         self.failed = "indextts2"

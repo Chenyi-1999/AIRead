@@ -411,6 +411,21 @@ class Studio:
     def _voice_details(self, role, model):
         return engine.voice_sample_details(role, model, data_dir=self.data_dir)
 
+    def _cast_for(self, lines):
+        if not self.desktop_mode:
+            return {}
+        from desktop.voice_cast import role_bindings
+        active = role_bindings(self.data_dir)
+        ids = {line["role"] for line in lines}
+        return {key: binding for key, binding in active.items() if key in ids}
+
+    def _with_cast(self, state):
+        bindings = self._cast_for(state["lines"])
+        clean = {key: value for key, value in state.items() if key not in ("roleBindings", "comparisonReferences")}
+        if bindings:
+            clean["roleBindings"] = bindings
+        return clean
+
     @staticmethod
     def _voice_token(scope, role, model, details):
         identity, _ = engine._identity(role)
@@ -428,12 +443,30 @@ class Studio:
         speaking = {line["role"] for line in (state["lines"] if lines is None else lines)
                     if engine._has_speech(line["text"])}
         rows = []
+        bindings = state.get("roleBindings")
+        if bindings is None:
+            bindings = self._cast_for(state["lines"] if lines is None else lines)
         for role in state["roles"]:
             if role["id"] not in speaking:
                 continue
             identity, _ = engine._identity(role)
             row = {"roleId": role["id"], "name": role["name"], "identity": identity,
                    "status": "missing", "sampleUrl": None, "sampleToken": None}
+            binding = bindings.get(role["id"])
+            if binding:
+                if binding.get("referenceId"):
+                    from desktop.cast_reference import get_reference
+                    _, transcript, sha = get_reference(self.data_dir, role["id"], binding["referenceId"])
+                else:
+                    original = self._voice_details(role, "qwen3")
+                    sha = original and original["referenceSha256"]
+                    transcript = original and original["sampleText"]
+                if sha == binding["referenceSha256"] and binding.get("referenceText", transcript) == transcript:
+                    row.update(status="confirmed", sampleToken=binding["versionId"])
+                    if binding.get("jobId"):
+                        row["sampleUrl"] = "/audio/" + binding["jobId"] + ".mp3"
+                rows.append(row)
+                continue
             details = self._voice_details(role, state["model"])
             if details:
                 token = self._voice_token(scope, role, state["model"], details)
@@ -560,7 +593,7 @@ class Studio:
     def review_audio(self, url):
         """Resolve only current book/cast references, including an unopened chapter."""
         with self.lock:
-            match = re.fullmatch(r"/audio/voices/review/(q4|q8|zipvoice|qwen3|indextts2|indextts25|cosyvoice3)/([0-9a-f]{64})/([0-9a-f]{64})\.(wav|mp3)", url)
+            match = re.fullmatch(r"/audio/voices/review/(q4|q8|zipvoice|qwen3|indextts2|indextts25|cosyvoice3|voxcpm1)/([0-9a-f]{64})/([0-9a-f]{64})\.(wav|mp3)", url)
             if match is None:
                 raise APIError(404, "Voice sample unavailable")
             model, role_key, sample_token, extension = match.groups()
@@ -676,7 +709,7 @@ class Studio:
                 source_hash = fingerprint(snapshot)
             except (KeyError, TypeError):
                 pass
-        stale = self._publication_stale(state, source_hash, snapshot)
+        stale = self._publication_stale(self._with_cast(state), source_hash, snapshot)
         url = "/audio/" + published["id"] + ".mp3"
         saved = self.store["library"]["chapters"].get(chapter_id)
         previous = saved.get("preview") if saved else None
@@ -787,8 +820,12 @@ class Studio:
     def _chapter_state(self, chapter_id):
         library = self.store["library"]
         saved = library["chapters"][chapter_id]["state"]
-        return dict(copy.deepcopy(saved), rev=self.store["state"]["rev"],
-                    roles=copy.deepcopy(library["roles"]))
+        state = dict(copy.deepcopy(saved), rev=self.store["state"]["rev"], roles=copy.deepcopy(library["roles"]))
+        state.pop("roleBindings", None)
+        state.pop("comparisonReferences", None)
+        if self.desktop_mode:
+            state["model"] = self.store["state"]["model"]
+        return state
 
     def _retain_active(self):
         library = self.store.get("library")
@@ -796,7 +833,7 @@ class Studio:
             return
         saved = library["chapters"][library["activeChapterId"]]
         saved["state"] = {key: copy.deepcopy(value) for key, value in self.store["state"].items()
-                          if key not in ("roles", "rev")}
+                          if key not in ("roles", "rev", "roleBindings", "comparisonReferences")}
         saved["preview"] = copy.deepcopy(self.store.get("preview"))
 
     def open_chapter(self, payload):
@@ -922,7 +959,7 @@ class Studio:
         except (ValueError, KeyError, TypeError, APIError) as error:
             raise APIError(422, "Cue mapping is invalid") from error
 
-    def create_job(self, payload, *, target_chapter_id=None):
+    def create_job(self, payload, *, target_chapter_id=None, cast_reference_id=None, recast_from=None):
         """Queue one immutable snapshot; desktop batches may target another chapter.
 
         target_chapter_id is an internal keyword, never read from HTTP payloads.
@@ -968,10 +1005,32 @@ class Studio:
             library = self.store.get("library")
             chapter_id = target_chapter_id or (library.get("activeChapterId") if library else None)
             voice_scope = self._voice_scope(state, chapter_id)
-            references = self._comparison_references(state, lines) if comparison else None
+            if comparison and cast_reference_id is not None:
+                from desktop.cast_reference import get_reference
+                role_id = lines[0]["role"]
+                _, transcript, sha = get_reference(self.data_dir, role_id, cast_reference_id)
+                state = dict(state, roleBindings={role_id: {"model": override, "referenceId": cast_reference_id,
+                                                            "referenceSha256": sha}})
+                references = {role_id: {"referenceId": cast_reference_id, "sampleText": transcript, "referenceSha256": sha}}
+            else:
+                references = self._comparison_references(state, lines) if comparison else None
             if not comparison:
+                state = self._with_cast(state)
+                if recast_from is not None:
+                    previous, recast_roles = recast_from
+                    untouched = {line["role"] for line in lines} - set(recast_roles)
+                    def unchanged_cast(snapshot):
+                        return {r["id"]: r for r in snapshot["roles"] if r["id"] in untouched}
+                    if previous.get("lines") != state["lines"] or unchanged_cast(previous) != unchanged_cast(state):
+                        raise APIError(409, "章节台词或其他角色设定已编辑，请核对后用「生成本章」制作新版。")
+                    bindings = {key: value for key, value in previous.get("roleBindings", {}).items() if key in untouched}
+                    bindings.update({key: value for key, value in state.get("roleBindings", {}).items() if key in recast_roles})
+                    state = dict(state, roleBindings=bindings, model=previous["model"])
                 self._require_confirmed_voices(state, chapter_id, lines, voice_scope)
-            if not any(model["id"] == state["model"] and model["available"] for model in self.models()):
+            used_models = {state.get("roleBindings", {}).get(line["role"], {}).get("model", state["model"])
+                           for line in lines if engine._has_speech(line["text"])}
+            available = {row["id"] for row in self.models() if row["available"]}
+            if used_models - available:
                 raise APIError(422, "所选模型尚未安装")
             if sum(job["status"] in ("queued", "running") for job in self.store["jobs"]) >= 32:
                 raise APIError(429, "任务队列已满")
@@ -992,7 +1051,7 @@ class Studio:
                     # Only materialize the single chapter being queued. The
                     # existing completion path can publish it without selection.
                     library["chapters"][chapter_id] = {"state": {key: copy.deepcopy(value)
-                        for key, value in state.items() if key not in ("roles", "rev")},
+                        for key, value in state.items() if key not in ("roles", "rev", "roleBindings", "comparisonReferences")},
                         "preview": None, "unassignedQuotes": unassigned}
                     prepared = True
             if payload["kind"] == "line":
@@ -1111,7 +1170,7 @@ class Studio:
                     lines = [line for line in lines if line["id"] == job["lineId"]]
                 with self.lock:
                     if job.get("comparison"):
-                        if self._comparison_references(snapshot, lines) != snapshot.get("comparisonReferences"):
+                        if not snapshot.get("roleBindings") and self._comparison_references(snapshot, lines) != snapshot.get("comparisonReferences"):
                             raise RuntimeError("对照参考声线已改变，请重新发起对照")
                     else:
                         self._require_confirmed_voices(snapshot, job.get("chapterId"), lines,
@@ -1163,7 +1222,7 @@ class Studio:
                     # A chapter switch changes the global revision, not content.
                     # Older renders remain accessible in jobs but cannot replace
                     # a current chapter preview after manuscript/cast edits.
-                    if self._publication_stale(self._chapter_state(job["chapterId"]), job["contentHash"], snapshot) is False:
+                    if self._publication_stale(self._with_cast(self._chapter_state(job["chapterId"])), job["contentHash"], snapshot) is False:
                         preview["contentHash"] = job["contentHash"]
                         chapter_record["preview"] = copy.deepcopy(preview)
                         if library["activeChapterId"] == job["chapterId"]:
@@ -1244,11 +1303,11 @@ class Handler(BaseHTTPRequestHandler):
             raise APIError(400, "Incomplete body")
         return body
 
-    def _payload(self):
+    def _payload(self, limit=STATE_LIMIT):
         if self.headers.get_content_type() != "application/json":
             raise APIError(415, "Use application/json")
         try:
-            return json.loads(self._body(STATE_LIMIT).decode("utf-8"),
+            return json.loads(self._body(limit).decode("utf-8"),
                               parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
         except (UnicodeError, ValueError, RecursionError):
             raise APIError(400, "Invalid JSON")
@@ -1332,7 +1391,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise APIError(405, "Method not allowed")
             if path.startswith("/audio/"):
                 filename = path[len("/audio/"):]
-                review_audio = re.fullmatch(r"voices/review/(q4|q8|zipvoice|qwen3|indextts2|indextts25|cosyvoice3)/([0-9a-f]{64})/([0-9a-f]{64})\.(wav|mp3)", filename)
+                review_audio = re.fullmatch(r"voices/review/(q4|q8|zipvoice|qwen3|indextts2|indextts25|cosyvoice3|voxcpm1)/([0-9a-f]{64})/([0-9a-f]{64})\.(wav|mp3)", filename)
                 if review_audio:
                     target = studio.review_audio(path)
                 elif filename.startswith("voices/") and filename.endswith((".mp3", ".wav")):

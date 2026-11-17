@@ -95,7 +95,7 @@ class DesktopRenderer:
         if error:
             item["reason"] = error
         for model, label in (("indextts2", "IndexTTS2 · 本机"), ("indextts25", "IndexTTS2.5 · 本机"),
-                             ("cosyvoice3", "CosyVoice3 · 本机")):
+                             ("cosyvoice3", "CosyVoice3 · 本机"), ("voxcpm1", "VoxCPM 0.5B · 本机")):
             row = {"id": model, "label": label, "available": False}
             try:
                 self.ensure_ready(model)

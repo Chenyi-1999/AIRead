@@ -27,7 +27,7 @@ import zipfile
 
 from desktop.model_manager import _Cancelled, _DirectoryLock, _regular
 
-MODEL_IDS = ("indextts2", "indextts25", "cosyvoice3")
+MODEL_IDS = ("indextts2", "indextts25", "cosyvoice3", "voxcpm1")
 RUNTIME_VERSION = "v0.9.5"
 _registry = weakref.WeakValueDictionary()
 _registry_lock = threading.RLock()

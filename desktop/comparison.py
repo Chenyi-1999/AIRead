@@ -1,4 +1,4 @@
-"""Book-local, serial auditions using three existing chapter lines and their anchors."""
+"""Generate independent auditions from selected script lines and their bound voices."""
 from __future__ import annotations
 
 import copy
@@ -10,7 +10,7 @@ from desktop.workspace import write_json
 from studio.server import APIError
 
 
-MODELS = ("qwen3", "indextts2", "indextts25", "cosyvoice3")
+MODELS = ("qwen3", "indextts2", "indextts25", "cosyvoice3", "voxcpm1")
 CHAPTER = "ls-0390"
 SAMPLES = (("ls390-249", "ls-liuyumei", "安抚转为下令"),
            ("ls390-240", "ls-xiaoyuan", "危局中的平静自语"),
@@ -25,35 +25,58 @@ class Comparison:
         self._thread = None
         self._wake = threading.Event()
 
-    def selection(self):
+    def selection(self, chapter_id=CHAPTER, line_ids=None):
         with self.workspace.lock, self.workspace.studio.lock:
             studio = self.workspace.studio
-            result = {"bookId": self.workspace.config["active"], "chapterId": CHAPTER,
-                      "chapter": "第三百九十章", "lines": [], "signature": ""}
-            if not studio.book or CHAPTER not in studio.book.chapters:
-                return dict(result, reason="请打开含第 390 章的《捞尸人》台本包。")
-            state, _ = studio._read_chapter(CHAPTER)
+            legacy = line_ids is None
+            if legacy:
+                if chapter_id != CHAPTER:
+                    raise APIError(400, "请选择要试听的台词。")
+                samples = SAMPLES
+            else:
+                if (not isinstance(line_ids, list) or not 1 <= len(line_ids) <= 12
+                        or any(not isinstance(key, str) or not key or len(key) > 100 for key in line_ids)
+                        or len(set(line_ids)) != len(line_ids)):
+                    raise APIError(400, "每次可选择 1 至 12 句不同的台词试听。")
+                samples = [(key, None, "") for key in line_ids]
+            chapter_id = chapter_id or None
+            result = {"bookId": self.workspace.config["active"], "chapterId": chapter_id,
+                      "chapter": "", "lines": [], "signature": ""}
+            if chapter_id is None and not studio.book:
+                state = studio.store["state"]
+            elif not isinstance(chapter_id, str) or not studio.book or chapter_id not in studio.book.chapters:
+                return dict(result, reason="找不到所选章节，请重新选择台词。")
+            else:
+                state, _ = studio._read_chapter(chapter_id)
             result["chapter"] = state["chapter"]
             lines = {line["id"]: (i, line) for i, line in enumerate(state["lines"])}
             roles = {role["id"]: role for role in state["roles"]}
             evidence = []
-            for line_id, expected_role, label in SAMPLES:
+            bindings = studio._cast_for(state["lines"]) if line_ids is not None else {}
+            for line_id, expected_role, label in samples:
                 if line_id not in lines:
-                    return dict(result, lines=[], reason="当前版本的第 390 章缺少对比用的原台词。")
+                    return dict(result, lines=[], reason="所选台词已变更，请重新选择。")
                 i, line = lines[line_id]
                 role = roles.get(line["role"])
-                if not role or line["role"] != expected_role:
-                    return dict(result, lines=[], reason="对比台词的说话人已改变，请在第 390 章核对这三句的角色。")
-                voice = studio._voice_details(role, "qwen3")
+                if not role or (expected_role and line["role"] != expected_role):
+                    return dict(result, lines=[], reason="请核对所选台词的说话人。")
+                reference_id = bindings.get(role["id"], {}).get("referenceId")
+                if reference_id:
+                    from desktop.cast_reference import get_reference
+                    _, transcript, digest = get_reference(studio.data_dir, role["id"], reference_id)
+                    voice = {"sampleText": transcript, "referenceSha256": digest}
+                else:
+                    voice = studio._voice_details(role, "qwen3")
                 ready = bool(voice and any(char.isalnum() for char in line["text"]))
                 result["lines"].append({"id": line_id, "roleId": role["id"], "roleName": role["name"],
-                    "text": line["text"], "direction": line.get("direction", ""), "label": label, "ready": ready})
+                    "text": line["text"], "direction": line.get("direction", ""), "label": label, "ready": ready,
+                    "referenceId": reference_id})
                 evidence.append([state["lines"][max(0, i - 2):i + 3], role,
                                  [voice["referenceSha256"], voice["sampleText"]] if voice else None])
             raw = json.dumps(evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             result["signature"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
             if not all(line["ready"] for line in result["lines"]):
-                result["reason"] = "三句都需要有效的台词和对应人物参考音，请核对台本或导入含声线的 .airead。"
+                result["reason"] = "所选台词需要有朗读文字和对应的人物参考音，请先准备角色声线。"
             return result
 
     @property
@@ -77,14 +100,14 @@ class Comparison:
             if path.stat().st_size > 131072:
                 raise ValueError("file size")
             saved = json.loads(path.read_text(encoding="utf-8"))
-            if saved["bookId"] != book_id or saved["chapterId"] != CHAPTER or not isinstance(saved["runs"], list):
+            if saved["bookId"] != book_id or not isinstance(saved["runs"], list):
                 raise ValueError("book")
             studio = self.workspace.studio
             with studio.lock:
                 jobs = {job["id"]: job for job in studio.store["jobs"] if job.get("comparison")}
                 for row in saved["runs"]:
                     job = jobs.get(row.get("jobId"))
-                    if job and job.get("chapterId") == CHAPTER and job.get("lineId") == row["lineId"] and job.get("model") == row["model"]:
+                    if job and job.get("chapterId") == saved["chapterId"] and job.get("lineId") == row["lineId"] and job.get("model") == row["model"]:
                         self._sync_row(studio, row, job)
                     elif row["status"] == "done":
                         row.update(status="error", error="上次试听文件缺失，请重新生成。")
@@ -104,29 +127,31 @@ class Comparison:
             self._load()
             return copy.deepcopy(self._state)
 
-    def start(self, book_id, models):
+    def start(self, book_id, models, *, chapter_id=CHAPTER, line_ids=None):
         with self.workspace.lock:
             if book_id != self.workspace.config["active"]:
-                raise APIError(409, "作品已切换，请重新打开试听对比。")
+                raise APIError(409, "作品已切换，请重新选择台词。")
             if not isinstance(models, list) or not models or any(m not in MODELS for m in models) or len(set(models)) != len(models):
-                raise APIError(400, "请选择要对比的模型。")
+                raise APIError(400, "请选择试听模型。")
             if self.active:
                 raise APIError(409, "已有试听正在生成。")
             self.workspace.require_idle()
             self._load()
-            selection = self.selection()
+            selection = self.selection(chapter_id, line_ids)
             if selection.get("reason"):
                 raise APIError(409, selection["reason"])
             for model in models:
                 if not self.model_ready(model):
                     raise APIError(409, "请先在「本地模型」完成所选模型的下载与校验。")
             preserved = []
-            if self._state.get("signature") == selection["signature"]:
+            if (self._state.get("chapterId") == selection["chapterId"]
+                    and self._state.get("signature") == selection["signature"]):
                 preserved = [r for r in self._state["runs"] if r["model"] not in models and r["status"] == "done"]
-            pending = [{"lineId": line["id"], "model": model, "status": "queued"}
+            pending = [{"lineId": line["id"], "model": model, "status": "queued", "referenceId": line["referenceId"]}
                        for model in models for line in selection["lines"]]
             previous = self._state
             self._state = dict(previous, phase="running", stopRequested=False, signature=selection["signature"],
+                               chapterId=selection["chapterId"], lineIds=line_ids,
                                runs=preserved + pending, message="按模型依次生成，只有一个片段占用推理设备。")
             try:
                 self._save()
@@ -181,12 +206,14 @@ class Comparison:
                     if studio is not self.workspace.studio or self._state["stopRequested"]:
                         self._finish("stopped", "试听已暂停，已完成的片段可播放。")
                         return
-                    if self.selection()["signature"] != self._state["signature"]:
+                    chapter_id = self._state["chapterId"]
+                    if self.selection(chapter_id, self._state.get("lineIds"))["signature"] != self._state["signature"]:
                         self._finish("stopped", "台词、演绎或参考音已变化，请按最新台本重新生成。")
                         return
                     try:
+                        options = {"cast_reference_id": row["referenceId"]} if row.get("referenceId") else {}
                         ticket = studio.create_job({"kind":"line", "lineId":row["lineId"],
-                            "modelOverride":row["model"], "rev":studio.store["state"]["rev"]}, target_chapter_id=CHAPTER)
+                            "modelOverride":row["model"], "rev":studio.store["state"]["rev"]}, target_chapter_id=chapter_id, **options)
                     except (APIError, ValueError, RuntimeError) as error:
                         row.update(status="error", error=str(error))
                         self._save()
@@ -207,7 +234,7 @@ class Comparison:
             with self.workspace.lock:
                 errors = sum(row["status"] == "error" for row in pending)
                 self._finish("error" if errors else "done",
-                             f"{errors} 个片段生成失败，其余已完成的片段可播放。" if errors else "所选模型的三句试听已完成。")
+                             f"{errors} 个片段生成失败，其余已完成的片段可播放。" if errors else "所选台词试听已完成。")
         except Exception as error:
             with self.workspace.lock:
                 self._finish("error", str(error))

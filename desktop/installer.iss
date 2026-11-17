@@ -1,4 +1,4 @@
-#define AppVersion "1.6.0"
+#define AppVersion "1.7.0"
 [Setup]
 AppId={{F51A5E9A-1538-4D8C-8D5C-2E1A32B527AF}
 AppName=声间 · 有声书工作室
@@ -42,10 +42,23 @@ Filename: "{tmp}\MicrosoftEdgeWebview2Setup.exe"; Parameters: "/silent /install"
 Filename: "{app}\AIReadStudio.exe"; Description: "打开声间有声书工作室"; Flags: postinstall nowait skipifsilent
 [Code]
 function ModelsDir(Param: String): String;
+var
+  Home: String;
+  Stored: TArrayOfString;
 begin
+  Home := GetEnv('AIREAD_DESKTOP_HOME');
+  if Home = '' then
+    Home := ExpandConstant('{localappdata}\AIReadStudio');
+  if LoadStringsFromFile(AddBackslash(Home) + 'model-path.txt', Stored) then
+    if GetArrayLength(Stored) = 1 then
+      if Trim(Stored[0]) <> '' then
+      begin
+        Result := Trim(Stored[0]);
+        Exit;
+      end;
   Result := GetEnv('AIREAD_MODELS');
   if Result = '' then
-    Result := ExpandConstant('{localappdata}\AIReadStudio\models');
+    Result := AddBackslash(Home) + 'models';
 end;
 
 function NeedsWebView: Boolean;

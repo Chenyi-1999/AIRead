@@ -209,6 +209,7 @@ function persistDraft() {
 }
 
 function change() {
+  window.dispatchEvent(new Event('airead:script-changed'));
   dirty = true;
   editVersion++;
   persistDraft();
@@ -787,6 +788,7 @@ $('#script-lines').addEventListener('focusin', event => {
   if (row) {
     selectedLine = row.dataset.line;
     $$('.script-line').forEach(el => el.classList.toggle('selected', el === row));
+    window.dispatchEvent(new Event('airead:line-selected'));
   }
 });
 $('#script-lines').addEventListener('input', event => {
@@ -1647,7 +1649,7 @@ $('#import-apply').onclick = async () => {
 loadState();
 if (document.documentElement.hasAttribute('data-desktop')) {
   const getBookChapters = () => library?.chapters || [];
-  import('/desktop/desktop.js').then(module => module.mount({save, loadState, openChapter, activeChapterId, openVoiceReview, getLoadedBookId, refreshJobs, getBookChapters})).catch(error => {
+  import('/desktop/desktop.js').then(module => module.mount({save, loadState, openChapter, activeChapterId, openVoiceReview, getLoadedBookId, refreshJobs, getBookChapters, ask, getAuditionSelection: () => ({chapterId: activeChapterId(), lineIds: state.lines.some(line => line.id === selectedLine) ? [selectedLine] : []})})).catch(error => {
     notice(`本地工作区暂未加载：${error.message}`, '重新连接', () => loadState(), true);
   });
 }

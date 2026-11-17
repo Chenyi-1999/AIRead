@@ -51,19 +51,20 @@ def test_comparison_and_optional_model_ui():
                         {"id": "indextts2", "label": "IndexTTS2", "available": True},
                         {"id": "indextts25", "label": "IndexTTS2.5", "available": False},
                         {"id": "cosyvoice3", "label": "CosyVoice3", "available": True}], "jobs": [], "preview": None}
-    anchors = {"bookId": "book-a", "chapterId": "ls-0390", "chapter": "第390章", "signature": "sig-current", "lines": [
-        {"id": "ls390-249", "roleId": "liuyumei", "roleName": "柳玉梅", "text": "我来替你守着。", "direction": "压低声音", "label": "柳玉梅", "ready": True},
-        {"id": "ls390-240", "roleId": "lizhuiyuan", "roleName": "李追远", "text": "现在不能回头。", "direction": "自语", "label": "危局自语", "ready": True},
-        {"id": "ls390-044", "roleId": "narrator", "roleName": "旁白", "text": "刀光从门边掠过。", "direction": "交锋", "label": "男旁白交锋", "ready": True}]}
+    anchors = {"bookId":"book-a", "chapterId":"ch-1", "chapter":"第一章", "signature":"sig-current", "lines":[{"id":"line-1", "roleId":"narrator", "roleName":"旁白", "text":"当前编辑正文。", "ready":True}]}
     status = {"models": {"phase": "ready", "ready": True, "progress": 1, "downloaded_bytes": 1_000_000,
                          "total_bytes": 1_000_000, "files": []},
               "optionalModels": {
                   "indextts2": {"ready": True, "phase": "ready", "message": "", "total": 200, "done": 200},
                   "indextts25": {"ready": False, "phase": "missing", "message": "", "total": 300, "done": 0},
                   "cosyvoice3": {"ready": True, "phase": "ready", "message": "", "total": 400, "done": 400}},
-              "device": "auto", "workdir": "C:\\Test", "active": "book-a", "books": [{"id": "book-a", "title": "对比试听测试"}],
+              "device": "auto", "workdir": "C:\\Test", "active": "book-a", "books": [{"id": "book-a", "title": "对比试听测试"}, {"id":"book-b","title":"可删除台本"}],
               "activeBook": {"id": "book-a", "title": "对比试听测试", "totalChapters": 2, "completedChapters": 0, "pendingChapters": 2},
               "busy": False, "batch": {"bookId": "book-a", "phase": "idle", "active": False, "total": 2}, "comparison": None}
+    status["models"].update(ready=False,phase="missing")
+    status["storage"] = {"paths": {"workspace":"D:/Books", "models":"D:/Models", "browser":"D:/Browser", "logs":"D:/Logs"}, "pendingPaths": None, "pendingRestart": False}
+    cast = {"bookId":"book-a","active":False,"phase":"idle","candidates":[],"adoptions":{},"history":[]}
+    cast_roles = [{"id":"narrator","name":"旁白","text":"当前编辑正文。","chapterId":"ch-1","lineId":"line-1","referenceUrl":"/reference.wav","referenceId":None,"signature":"role-signature"}]
     requests = []
     api_requests = []
 
@@ -91,6 +92,8 @@ def test_comparison_and_optional_model_ui():
         path = request.url.removeprefix(origin).split("?", 1)[0]
         if request.method == "GET" and path == "/desktop/status":
             route.fulfill(json=status)
+        elif request.method == "GET" and path == "/desktop/voice-cast":
+            route.fulfill(json=cast)
         elif request.method == "GET" and path == "/desktop/comparison":
             route.fulfill(json=anchors)
         elif request.method == "POST":
@@ -102,12 +105,41 @@ def test_comparison_and_optional_model_ui():
                 status["optionalModels"][model].update(ready=False, phase="downloading" if path.endswith("start") else "cancelled", done=100)
                 route.fulfill(json=status)
             elif path == "/desktop/comparison/start":
-                assert body == {"bookId": "book-a", "models": ["qwen3", "indextts2"]}
+                assert body == {"bookId": "book-a", "models": ["cosyvoice3"], "chapterId":"ch-1", "lineIds":["line-1"]}
                 assert request.headers.get("x-airead-book") == "book-a"
-                status["comparison"] = {"bookId": "book-a", "chapterId": "ls-0390", "signature": "sig-current", "phase": "done",
+                status["comparison"] = {"bookId": "book-a", "chapterId": "ch-1", "lineIds":["line-1"], "signature": "sig-current", "phase": "done",
                                         "message": "试听已完成", "runs": [
                     {"lineId": line["id"], "model": model, "status": "done", "url": f"/audio/{line['id']}-{model}.mp3"}
                     for line in anchors["lines"] for model in body["models"]]}
+                route.fulfill(json=status)
+            elif path == "/desktop/voice-cast/select":
+                route.fulfill(json={**cast,"roles":cast_roles})
+            elif path == "/desktop/voice-cast/start":
+                assert body["roleIds"] == ["narrator"]
+                assert body["model"] == "cosyvoice3"
+                cast.update(phase="done",candidates=[{"id":"candidate-one","roleId":"narrator","roleName":"旁白","model":"cosyvoice3","status":"done","url":"/candidate.wav","chapterId":"ch-1","lineId":"line-1","referenceId":None,"signature":"role-signature"}])
+                route.fulfill(json=cast)
+            elif path == "/desktop/voice-cast/adopt":
+                assert body["candidateIds"] == ["candidate-one"]
+                cast["adoptions"]["narrator"] = {"candidateId":"candidate-one","model":"cosyvoice3"}
+                route.fulfill(json=cast)
+            elif path == "/desktop/voice-cast/rollback":
+                cast["adoptions"] = {}
+                route.fulfill(json=cast)
+            elif path == "/desktop/voice-cast/reference":
+                assert body["design"] == "清楚的成年旁白"
+                route.fulfill(json={"referenceId":"reference-one","roleId":"narrator","text":"参考句"})
+            elif path == "/desktop/batch/recast":
+                assert body["roleIds"] == ["narrator"]
+                route.fulfill(json=status)
+            elif path == "/desktop/storage/pick":
+                route.fulfill(json={"path":"D:/CustomModels"})
+            elif path == "/desktop/storage":
+                status["storage"].update(pendingPaths=body["paths"],pendingRestart=True)
+                route.fulfill(json=status)
+            elif path == "/desktop/books/delete":
+                assert body == {"bookId":"book-b","confirmTitle":"可删除台本"}
+                status["books"] = [book for book in status["books"] if book["id"] != "book-b"]
                 route.fulfill(json=status)
             else:
                 route.fulfill(status=404, json={"error": "unexpected desktop action"})
@@ -123,48 +155,85 @@ def test_comparison_and_optional_model_ui():
             page.route("**/api/**", route_api)
             page.route("**/desktop/**", route_desktop)
             page.goto(origin)
-            page.wait_for_timeout(500)
+            page.locator("#desktop-comparison").wait_for(timeout=20000)
             if not page.locator("#desktop-comparison").count():
-                raise AssertionError(f"desktop overlay missing; page errors: {errors}; script loaded: {page.locator('body').inner_text()[:300]}")
+                raise AssertionError(f"desktop overlay missing; page errors: {errors}; notice: {page.locator('#notice-text').inner_text()}")
             expect(page.locator("#desktop-comparison")).to_be_visible()
-            expect(page.locator("#desktop-comparison-lines .desktop-comparison-line")).to_have_count(3)
-            expect(page.locator("#desktop-comparison-chapter")).to_contain_text("第390章")
-            expect(page.locator("#desktop-comparison-model-list input:checked")).to_have_count(3)
-            expect(page.locator("#desktop-comparison-model-list input[value=indextts25]")).to_be_disabled()
-            expect(page.locator("#model-select option[value=indextts2]")).to_be_enabled()
+            expect(page.locator("#desktop-comparison-start")).to_be_disabled()
+            expect(page.locator("#desktop-comparison-model-list")).to_have_count(0)
             page.locator("#desktop-models-open").click()
-            expect(page.locator("#desktop-models")).to_be_visible()
-            expect(page.locator("#desktop-optional-model-list")).to_contain_text("IndexTTS2.5")
-            assert "当前编辑正文" not in page.locator("#desktop-comparison-lines").inner_text()
-            expect(page.locator("#desktop-optional-model-list .desktop-optional-model")).to_have_count(3)
+            expect(page.locator("#desktop-optional-model-list .desktop-optional-model")).to_have_count(5)
             page.locator("#desktop-optional-model-list .desktop-optional-model").filter(has_text="IndexTTS2.5").get_by_role("button").click()
             expect(page.locator("#desktop-optional-model-list")).to_contain_text("正在下载")
             page.locator("#desktop-optional-model-list .desktop-optional-model").filter(has_text="IndexTTS2.5").get_by_role("button").click()
             expect(page.locator("#desktop-optional-model-list")).to_contain_text("已暂停")
-            assert ("/desktop/models/start", {"model": "indextts25"}) in requests
-            assert ("/desktop/models/cancel", {"model": "indextts25"}) in requests
             page.locator("#desktop-models [data-desktop-close]").first.click()
-            # Generate a subset. The display and audio controls stay in the
-            # comparison card; no chapter navigation or playback selection is involved.
-            page.locator("#desktop-comparison-model-list input[value=qwen3]").uncheck()
-            page.locator("#desktop-comparison-model-list input[value=indextts2]").uncheck()
-            page.locator("#desktop-comparison-model-list input[value=cosyvoice3]").uncheck()
-            expect(page.locator("#desktop-comparison-start")).to_be_disabled()
-            page.locator("#desktop-comparison-model-list input[value=qwen3]").check()
-            page.locator("#desktop-comparison-model-list input[value=indextts2]").check()
-            page.locator("#desktop-comparison-model-list input[value=indextts2]").focus()
-            assert page.evaluate("document.activeElement.value") == "indextts2"
+            page.locator("#model-select").select_option("cosyvoice3")
+            page.locator(".line-text").first.focus()
+            expect(page.locator("#desktop-comparison-chapter")).to_contain_text("CosyVoice3")
             page.locator("#desktop-comparison-start").click()
-            expect(page.locator("#desktop-comparison-status")).to_contain_text("试听已完成")
-            expect(page.locator("#desktop-comparison-lines audio")).to_have_count(6)
-            page.evaluate("window.comparisonAudioBeforeReload = document.querySelector('#desktop-comparison-lines audio')")
-            assert ("/desktop/comparison/start", {"bookId": "book-a", "models": ["qwen3", "indextts2"]}) in requests
+            expect(page.locator("#desktop-comparison-lines audio")).to_have_count(1)
+            assert ("/desktop/comparison/start", {"bookId":"book-a", "models":["cosyvoice3"], "chapterId":"ch-1", "lineIds":["line-1"]}) in requests
             assert not any(path == "/api/library/open" for _, path in api_requests)
-            assert state["chapterId"] == "ch-1"
-            page.locator("#desktop-comparison-reload").click()
-            expect(page.locator("#desktop-comparison-lines audio")).to_have_count(6)
-            expect(page.locator("#desktop-comparison-status")).to_contain_text("试听已完成")
-            assert page.evaluate("window.comparisonAudioBeforeReload === document.querySelector('#desktop-comparison-lines audio')")
+            page.locator("#desktop-storage-open").click()
+            expect(page.locator("#desktop-path-models")).to_have_value("D:/Models")
+            page.locator('[data-pick-path="models"]').click()
+            expect(page.locator("#desktop-path-models")).to_have_value("D:/CustomModels")
+            page.locator("#desktop-storage-save").click()
+            expect(page.locator("#desktop-storage-pending")).to_contain_text("重新启动")
+            assert status["storage"]["pendingPaths"]["models"] == "D:/CustomModels"
+            page.locator("#desktop-storage [data-desktop-close]").first.click()
+            page.locator("#desktop-books-open").click()
+            page.locator('.desktop-book-list li').filter(has_text="可删除台本").get_by_role("button", name="删除作品《可删除台本》").click()
+            expect(page.locator("#confirm-message")).to_contain_text("台本、人物参考音")
+            page.locator("#confirm-yes").click()
+            expect(page.locator('.desktop-book-list')).not_to_contain_text("可删除台本")
+            page.locator("#desktop-books [data-desktop-close]").first.click()
+            page.locator('[data-view="roles"]').click()
+            page.locator('#cast-refresh').click()
+            expect(page.locator('.desktop-cast-role')).to_have_count(1)
+            page.locator('[data-sample]').click()
+            assert any(path == '/desktop/voice-cast/select' and body.get('samples') == {'narrator':{'chapterId':'ch-1','lineId':'line-1'}} for path,body in requests)
+            page.locator('#cast-start').click()
+            expect(page.locator('.desktop-cast-audio audio')).to_have_count(2)
+            page.locator('[data-view="script"]').click()
+            page.locator('#model-select').select_option('indextts2')
+            page.locator('[data-view="roles"]').click()
+            expect(page.locator('[data-adopt]')).to_be_disabled()
+            expect(page.locator('#cast-adopt-all')).to_be_disabled()
+            page.locator('[data-view="script"]').click()
+            page.locator('#model-select').select_option('cosyvoice3')
+            page.locator('[data-view="roles"]').click()
+            page.locator('#cast-missing').uncheck()
+            page.locator('#cast-refresh').click()
+            expect(page.locator('[data-adopt]')).to_be_enabled()
+            page.locator('[data-adopt]').click()
+            expect(page.locator('.desktop-cast-role-heading')).to_contain_text('已采用候选')
+            page.locator('[data-rollback]').click()
+            expect(page.locator('[data-rollback]')).to_be_disabled()
+            page.locator('summary').filter(has_text='重新选角').click()
+            page.locator('[data-reference-design]').fill('清楚的成年旁白')
+            page.locator('[data-reference-save]').click()
+            expect(page.locator('#cast-status')).to_contain_text('已调整')
+            expect(page.locator('[data-adopt]')).to_be_disabled()
+            expect(page.locator('#cast-adopt-all')).to_be_disabled()
+            page.locator('#cast-refresh').click()
+            expect(page.locator('[data-adopt]')).to_be_disabled()
+            expect(page.locator('#cast-adopt-all')).to_be_disabled()
+            assert any(path == '/desktop/voice-cast/select' and body.get('referenceIds') == {'narrator':'reference-one'} for path,body in requests)
+            page.locator('#cast-recast').click()
+            page.locator('#confirm-yes').click()
+            page.wait_for_timeout(300)
+            assert ('/desktop/batch/recast', {'bookId':'book-a','roleIds':['narrator'],'chapterRange':None}) in requests
+            page.set_viewport_size({"width":390,"height":844})
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            artifacts = Path('D:/A_GPT/AIRead-Desktop-QA/unified-workbench-ui')
+            artifacts.mkdir(parents=True,exist_ok=True)
+            page.screenshot(path=str(artifacts/'roles-mobile.png'),full_page=True)
+            page.set_viewport_size({"width":1440,"height":1000})
+            page.screenshot(path=str(artifacts/'roles-desktop.png'),full_page=True)
+            page.locator('[data-view="script"]').click()
+            page.screenshot(path=str(artifacts/'script-desktop.png'),full_page=True)
             assert not errors, errors
             browser.close()
     finally:

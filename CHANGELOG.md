@@ -316,3 +316,50 @@
 - Codex 主代理完成桌面 1.6.0 发布与可复用 ASR 模型归档，续记 AIREAD-DESKTOP-160-PUBLISH。发布源码提交 50ead98d27c77d5b7828f76b4726d672bd73766c 和标签 v1.6.0 均已推送并核对。Gitee 正式发行版 https://gitee.com/star1999/airead/releases/tag/v1.6.0（ID 1316776），已公开读取到 7 个安装分卷、SHA256SUMS.txt 和 Windows安装说明.txt。9 件均从远端下载并比对 SHA-256，分卷完整性测试通过，恢复安装程序的 SHA-256 与原交付一致。首轮专项测试跳过的 2 项已用安装包所用 FFmpeg 9.0.2 补跑通过，所属原生模块的 11 项全部通过。未在真实 RTX 3060 Ti 上运行三个新增引擎的权重。
 - 将原 D:/A_GPT/AIRead-QA-20261111 的 SenseVoice int8、Paraformer small/large、Whisper small/medium 存入 D:/A_GPT/GPT-BackUp/共享语音转录模型/2026-11，独立 ZIP 后缀 2f8366db，SHA-256 1aa99f6f65300654f1b8fd82e1770fe1d0d6cec3413e175933ac7f09c067934a。包含 44 份权重、词表、来源及使用资料等，已核验成员、恢复样本、外部校验和及总索引。按清单移除旧 QA 的 12 个普通权重/词表文件，共 2,465,728,139 字节，复核均已移除。原验收报告、运行环境和恢复说明保存在旧 QA 目录；应用层重新加载推理未重测，历史脚本使用前须按说明恢复路径。C 盘项目无转录权重；桌面配音 TTS 模型不涉及本次迁移。
 - 受影响的项目文件为本日志，外部归档索引、ASR 恢复说明及验收记录已更新。附件校验记录位于 D:/A_GPT/AIRead-Desktop-QA/gitee-v1.6.0，ASR 管理记录为 D:/A_GPT/GPT-BackUp/管理记录/20261116-224402-ASR-SHARED-RELOCATE.json。本次发布目的地为 Gitee，未部署远程服务器。
+
+## 2026-11-16 23:14:22 Asia/Shanghai · 20261116-231422-AIREAD-160-QA-CLEANUP
+
+- Codex 主代理执行用户单独授权的 1.6.0 发布校验临时清理。仅在 D:/A_GPT/AIRead-Desktop-QA/gitee-v1.6.0 下永久删除 downloaded 中的 9 份下载副本、restore 中的验收安装包、5 个临时 HTTP 文件（cdn-head.txt、current-download-headers.txt、current-download-init、download-headers.txt、download-init）。合计 15 个普通文件、1,155,374,382 字节，各自只有一个硬链接；10 个交付件副本清理前已对照正式件及发布散列，删除后逐项确认不存在。
+- D 盘校验目录剩余 25 个文件，逐项复算 SHA-256 与操作前一致，含七个分卷、安装说明、校验清单、上传收据和发布校验报告。共享转录模型备份 2f8366db 的 SHA-256 仍为 1aa99f6f65300654f1b8fd82e1770fe1d0d6cec3413e175933ac7f09c067934a。审计报告保留原始版本。
+- 仅盘点项目 dist 的 14 件交付物，共 2,489,771,403 字节。8 件与历史发布 ZIP 成员逐件比对内容散列一致，另外 6 件与归档内全书情节版制作包中的成员逐件匹配。1.4.0 和三份原全书台本为前次要求保留项，1.5.0、该版对照试听、1.6.0 以及七件情节版交付于此后生成。未变更 dist 的文件或打包规则。仅本日志更新，未提交、推送或部署。
+
+## 2026-11-16 23:16:49 Asia/Shanghai · 20261116-231649-AIREAD-DIST-150-CLEANUP
+
+- Codex 主代理按用户确认永久删除 dist/声间有声书工作室-1.5.0-Setup-x64.exe 和 dist/捞尸人-第390章/柳玉梅第249句-旧版与场景演绎.mp3，共 577,929,241 字节。操作前直接读取 D 盘历史发布 ZIP 678f6e3d 与 f288bc39 中对应成员，SHA-256 与 C 盘原件及归档清单逐项一致。操作后核实两个目标路径均已移除，dist 其余 12 个文件的路径、大小与修改时间均与操作前一致。
+- 本次更新项目 CHANGELOG.md，D 盘备份只读，核验完成无待办。未提交、推送或部署。
+
+## 2026-11-17 00:06:38 Asia/Shanghai · 20261117-000638-AIREAD-170-CAST
+
+- Codex 主代理与开发、前端和复核子代理整合 Windows 1.7.0。桌面工作台统一模型选择、当前台词试听和正式制作；全书角色支持分范围试配、上传参考 WAV 或 Qwen 描述设计、可选试听、逐人/批量采用与回退。正式配音按每个角色的绑定选模型和录音，旧成品可手动按角色与章节重配。角色参考音按作品和内容保存，修正同声线设定人物的参考音索引和回退后旧快照污染。
+- 更新 desktop/{launcher,workspace,batch,comparison,optional_models}.py、desktop/{AIReadStudio.spec,installer.iss,optional_manifest.json,THIRD-PARTY.txt}、desktop/web/、studio/{server,library,engine,desktop_render,native_clone}.py、studio/web/app.js、README.md。新增 desktop/{book_delete,cast_reference,voice_cast,storage}.py 及针对性测试，扩充现有桌面、原生渲染和浏览器回归。书库支持删除独立副本；存储设置支持作品、模型、浏览器数据、日志目录，切换前校验。新增 VoxCPM 0.5B Q8 按需下载和本地推理适配。
+- 已通过目录迁移专项 10 项和浏览器的选中句试听、跨书续作、下载、删除、目录设置、候选跨模型/参考隔离、采用回退与手动重配操作。108 项合并回归首轮 1 项旧固定模型数量断言失败、1 项平台跳过；修正断言后该项重跑通过。正在校验真实 VoxCPM、混合角色渲染及最终安装包。无 Git 提交、推送、服务器部署或既有版本清理。
+
+## 2026-11-17 00:32:14 Asia/Shanghai · 20261117-003214-AIREAD-170-WEBVIEW-MOVE
+
+- Codex 主代理与目录迁移排障代理在隔离 D 盘书库中实际启动冻结版、导入测试书并更改全部四项目录。在第一次重启中 WebView2 的 GrShaderCache 锁导致回退。已停止本轮压缩并移除未完成的 1.7.0 安装程序，原书库和设置仍可用。desktop/storage.py 针对 WebView2 跳过可重建缓存，并对持久文件短暂占用有界重试后校验复制；desktop/test_storage.py 增加缓存、Cookie、IndexedDB 占用与其他目录同名缓存的专项覆盖。待最终双启动验证及重建归档。
+- 已复测采用自定义参考音后的工作台逐句试听和代表句变更保护，新增两项通过。已成品章节按角色重配以及回退后的首次批量配音皆已通过真实 FFmpeg 管线验证。未提交、推送或部署。
+
+## 2026-11-17 00:53:29 Asia/Shanghai · 20261117-005329-AIREAD-170-NATIVE-CACHE
+
+- Codex 主代理在 VoxCPM 实测中确认 audio.cpp 从 GGUF 提取的 tokenizer 也会占用系统临时目录。修改 studio/native_clone.py 使 Windows 模型子进程的 TEMP、TMP、TMPDIR 使用当前作品的 native-cache，独立调用时沿用当前任务目录。studio/tests/test_native_clone.py 的真实子进程临时目录与超时回收两项通过，1.7.0 重新冻结以带入修正。
+- 已通过 15 项目录迁移测试、真实 WebView2 资料的 123 个文件校验、打包版两次启动验证（四目录、书库与网页草稿）、不同 roleId 和不同模型混合配音的真实 FFmpeg 回归。精确发布运行库与完整 0.85 GB VoxCPM GGUF 经软件离线 SHA 校验为可用，旧 i5 CPU 上的长句在 1800 秒超时，目标 8 GB GPU 未实测。源码、安装程序和 D 盘归档最终校验待本轮封包后登记。未提交、推送或部署。
+
+## 2026-11-17 01:07:12 Asia/Shanghai · 20261117-010712-AIREAD-170-STABLE-RESTART
+
+- Codex 主代理与迁移排障代理修正 Windows 快速重启中旧 WebView2 进程尚在轮转文件的另一种竞争。desktop/storage.py 与 desktop/test_storage.py 在复制前后检查有效文件集合、身份与时间，持久数据被替换时重新复制整轮暂存快照；记录用户明确采用非空目录的意图，重试时保留旧库及意外出现的非空目标。最后 21 项专项通过，两个从盘恢复采用意图的强化断言重跑通过；实机失败资料中 118 份保留文件校验匹配，隔离书库和网页草稿重新启动验证通过。准备从定稿重新封包。
+- VoxCPM 两次真实 CPU 推理均在 1800 秒超时，无有效试听文件。按安装版清单验证本地模型与运行库、以及模型元信息识别均通过，可在有兼容 CUDA 环境的设备试听。无 Git 提交、推送或服务器部署。
+
+## 2026-11-17 01:14:30 Asia/Shanghai · 20261117-011430-AIREAD-170-WINDOWS-VERIFIED
+
+- Codex 主代理完成 1.7.0 本地 Windows 交付。dist/声间有声书工作室-1.7.0-Setup-x64.exe 实测产品版本 1.7.0、577738033 字节、SHA-256 1556e2c89e6bbbbe4d3d3a2998be76190a50db8c1e7ae801ef4cb4bd68e7a369。封包前比对 14 个冻结 Python 模块和 6 个资源与源码；用两套独立 WebView2 数据做四次真实启动，分别导入书、迁移四类数据，再次打开核对当前书和 localStorage 草稿，两套均通过。最终合并回归 188 项，187 项通过、1 项平台条件跳过，无失败。
+- 标准 desktop/build.ps1 已登记 D:/A_GPT/GPT-BackUp/GPT-AIRead/2026-11 下的源码 ZIP 123cc90e 和历史发布 ZIP 4988fb09。另行复算两个 ZIP、外部校验文件和索引散列；直接回读归档内安装包，内容散列与 dist 完全相同。校验报告 D:/A_GPT/AIRead-Desktop-QA/workbench170-ca3fc172/release-verified.json。可复用的独立 VoxCPM 模型目录在 D:/A_GPT/AIRead-Desktop-QA/voxcpm1-integration/models。自动审批策略拦截递归清理本轮约 238 MiB 的隔离构建/测试目录，目录仍保留；未触碰历史版本。仅本地交付，未 Git 提交、推送 Gitee 或远程部署。GPU 实机试听待验证。
+
+## 2026-11-17 07:57:51 Asia/Shanghai · 20261117-075751-AIREAD-170-QA-CLEANUP-BLOCKED
+
+- Codex 主代理按用户确认核对 D:/A_GPT/AIRead-Desktop-QA/workbench170-ca3fc172 内本轮的 11 个隔离构建和测试目录。共 2865 个普通文件，249901286 字节。自动审批在进程创建前拦截按明确目录递归删除及逐项普通文件、空目录清理，返回 blocked by policy。复点清单一致，释放空间 0 字节。
+- 两次 SHA-256 核验确认同层 18 份文件、1.7.0 安装包、两个归档 ZIP 与 VoxCPM GGUF 未变。本次仅追加 CHANGELOG.md。未提交、推送或部署。
+
+## 2026-11-17 20:03:20 Asia/Shanghai · 20261117-200320-AIREAD-170-GITEE-PREPARE
+
+- Codex 主代理按用户确认发布 Windows 1.7.0。对照 D 盘 123cc90e 源码归档逐字节检查 112 个发行文件，其余 CHANGELOG.md 仅追加记录；核对源码与安装包 ZIP 及归档内和 dist 的安装程序 SHA-256。安装程序 577738033 字节，SHA-256 1556e2c89e6bbbbe4d3d3a2998be76190a50db8c1e7ae801ef4cb4bd68e7a369。冻结版回归、迁移和模型验证情况见 20261117-011430-AIREAD-170-WINDOWS-VERIFIED。
+- 提交范围为本版 README、CHANGELOG、desktop 与 studio 的已验收源码、前端、打包配置和测试；独立制本技能及校读材料继续留在工作区。D:/A_GPT/AIRead-Desktop-QA/gitee-v1.7.0 存放七份 90 MiB 规格的 7-Zip 分卷、SHA256SUMS.txt 和 Windows安装说明.txt，7z t 通过。制作发布记录时尚未提交、推送或上传，计划在 Gitee 回读、恢复安装包并续记结果。

@@ -17,6 +17,7 @@ from studio.books.prepare_laoshiren import build as build_laoshiren
 from studio.books.prepare_laoshiren_ch208 import build as build_chapter_208
 from studio.server import APIError, Studio, replace_state_file
 from desktop.script_pack import ScriptPack
+from desktop.storage import Storage
 
 
 def write_json(path, value):
@@ -35,19 +36,26 @@ class Workspace:
     def __init__(self, home, resources):
         self.home, self.resources = Path(home), Path(resources)
         self.home.mkdir(parents=True, exist_ok=True)
+        self.storage = Storage(self.home)
         self.lock = threading.RLock()
-        self.index = self.home / "desktop.json"
+        self.index = self.storage.paths["workspace"] / "desktop.json"
+        self.index.parent.mkdir(parents=True, exist_ok=True)
+        legacy = self.home / "desktop.json"
+        if not self.index.exists() and legacy.is_file():
+            write_json(self.index, json.loads(legacy.read_text(encoding="utf-8")))
         if self.index.is_file():
             self.config = json.loads(self.index.read_text(encoding="utf-8"))
         else:
             self.config = {"active": "draft", "books": {"draft": "自由剧本"}, "device": "auto"}
             write_json(self.index, self.config)
+        from desktop.book_delete import resume_book_deletes
+        resume_book_deletes(self)
         self.studio = self._open(self.config["active"])
 
     def directory(self, key):
         if key != "draft" and not re.fullmatch(r"[0-9a-f]{32}", key):
             raise ValueError("无效的作品编号")
-        return self.home / "books" / key
+        return self.storage.paths["workspace"] / key
 
     def _open(self, key):
         data = self.directory(key)

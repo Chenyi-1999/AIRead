@@ -18,6 +18,7 @@ https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.5
 IndexTTS-2、IndexTTS-2.5 和 Fun-CosyVoice3 的源项目及量化权重来源：
 https://github.com/index-tts/index-tts
 https://github.com/FunAudioLLM/CosyVoice
+VoxCPM 0.5B (Apache-2.0): https://github.com/OpenBMB/VoxCPM
 https://huggingface.co/audio-cpp/audio.cpp-gguf
 https://modelscope.cn/models/HereIsMark/audio.cpp-gguf
 下载地址、版本、文件大小和 SHA-256 见随程序安装的 desktop/optional_manifest.json。

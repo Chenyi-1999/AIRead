@@ -33,7 +33,7 @@ DESKTOP_MAX_LINES = 2000
 MAX_TEXT = 40000
 CHUNK_CHARS = 90
 SAMPLE_RATE = 24000
-NATIVE_CLONE_MODELS = ("indextts2", "indextts25", "cosyvoice3")
+NATIVE_CLONE_MODELS = ("indextts2", "indextts25", "cosyvoice3", "voxcpm1")
 MAX_DURATION = 7200
 TARGET_LUFS = -18.0
 TRUE_PEAK_DBTP = -1.5
@@ -1021,8 +1021,12 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
     clone_mode = model_choice in ("zipvoice", "qwen3") or native_clone
     native = qwen_files(root) if model_choice == "qwen3" and backend is None else None
     if backend is not None:
-        backend.ensure_ready(model_choice)
-        weights = {model_choice: backend.fingerprint(model_choice)}
+        bindings = state.get("roleBindings", {})
+        required = {bindings.get(line["role"], {}).get("model", model_choice) for line in lines if _has_speech(line["text"])}
+        weights = {}
+        for selected in required:
+            backend.ensure_ready(selected)
+            weights[selected] = backend.fingerprint(selected)
     elif model_choice == "qwen3":
         weights = {"qwen3": _model_stamp(native.values())}
     elif model_choice == "zipvoice":
@@ -1054,16 +1058,18 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
         # adjacent short sentences stay together to avoid tiny synthesis units.
         spoken = _spoken_text(text)
         performance = plans_by_id[str(line["id"])] if expressive else None
+        binding = state.get("roleBindings", {}).get(line["role"], {}) if backend is not None else {}
+        selected = binding.get("model", model_choice)
         whole_take = _cache_dir().parent / "reviewed-takes" / (
-            reviewed_key(by_id[line["role"]], spoken, direction, model_choice) + ".wav")
-        if not comparison and performance is not None and performance["delivery"] in ("auto", "plain") and whole_take.is_file():
+            reviewed_key(by_id[line["role"]], spoken, direction, selected) + ".wav")
+        if not binding and not comparison and performance is not None and performance["delivery"] in ("auto", "plain") and whole_take.is_file():
             # A human-approved whole take outranks inferred internal beats.
             performance = dict(performance, phase="plain", reviewedWholeTake=True)
             groups = [(spoken, "plain")]
         else:
             groups = scene_prosody.beats(spoken, direction, performance) if performance else [(spoken, "plain")]
         parts = [(part, phase) for group, phase in groups
-                 for part in _chunks(group, 120 if native_clone else 360 if clone_mode else CHUNK_CHARS)]
+                 for part in _chunks(group, 120 if selected in NATIVE_CLONE_MODELS else 360 if clone_mode else CHUNK_CHARS)]
         for part_index, (part, phase) in enumerate(parts):
             beat = dict(performance, phase=phase, beatIndex=part_index, beatCount=len(parts)) if performance else None
             cues.append((line["id"], by_id[line["role"]], part, direction, part_index == len(parts) - 1, beat))
@@ -1084,11 +1090,21 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
             # Resolve all references before loading ZipVoice, so a missing voice's
             # Q8 bootstrap cannot overlap the resident ONNX model in memory.
             for _, role, text, _, _, _ in cues:
-                identity, _ = _identity(role)
+                identity = role["id"]
                 if identity in anchors or not _has_speech(text):
                     continue
                 runner.cue_deadline = time.monotonic() + runner.timeout
+                binding = state.get("roleBindings", {}).get(role["id"], {}) if backend is not None else {}
+                if binding.get("referenceId"):
+                    from desktop.cast_reference import get_reference
+                    wav, transcript, digest = get_reference(backend.data_dir, role["id"], binding["referenceId"])
+                    if digest != binding["referenceSha256"]:
+                        raise RuntimeError("选定的角色参考音发生变化，请重新试配。")
+                    anchors[identity] = wav, transcript
+                    continue
                 anchors[identity] = _load_anchor(role)
+                if binding and (not anchors[identity] or _anchor_checksum(anchors[identity][0]) != binding["referenceSha256"]):
+                    raise RuntimeError("采用的声线与当前参考音不一致，请重新试配该角色。")
                 if comparison:
                     details = voice_sample_details(role, "qwen3")
                     frozen = state["comparisonReferences"].get(role["id"])
@@ -1100,7 +1116,7 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
                             anchors[identity][1] != frozen["sampleText"]):
                         raise RuntimeError("对照参考声线已改变，请重新发起对照")
                 if backend is not None:
-                    if native_clone or comparison:
+                    if binding or native_clone or comparison:
                         if not _qwen_voice(role, anchors[identity]):
                             raise RuntimeError("请先在 Qwen3 中准备并确认当前人物的参考声线，再使用其他模型")
                     else:
@@ -1150,16 +1166,18 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
                             record.update(phase="plain", tempo=1.0, pitchSemitones=0.0, pitchMethod="none")
                         pause = max(pause, 0.45 if any(mark in text for mark in "。！？…!?；;") else 0.2)
                     else:
-                        anchor = anchors[identity]
-                        cue_model = model_choice
+                        anchor = anchors[role["id"]]
+                        binding = state.get("roleBindings", {}).get(role["id"], {}) if backend is not None else {}
+                        cue_model = binding.get("model", model_choice)
+                        native_cue = cue_model in NATIVE_CLONE_MODELS
                         cue_weights = weights[cue_model] if clone_mode else weights
-                        if clone_mode and not native_clone and not comparison:
+                        if clone_mode and not native_cue and not comparison and not binding:
                             anchor, reference_style = _expressive_reference(identity, direction, anchor)
                             if reference_style:
                                 record["referenceStyle"] = reference_style
                         record["renderer"] = cue_model
                         take = _cache_dir().parent / "reviewed-takes" / (reviewed_key(role, text, direction, cue_model) + ".wav")
-                        reviewed = take.is_file() and not comparison
+                        reviewed = take.is_file() and not comparison and not binding
                         if reviewed and performance is not None and performance["delivery"] in ("auto", "plain"):
                             performance = dict(performance, phase="plain")
                             tempo, pause_scale = _prosody(direction)
@@ -1173,7 +1191,7 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
                         # cache. New pacing words and every expressive phase
                         # have a separate scope; returning to plain may safely
                         # reuse the old unshifted audio after context changes.
-                        if (not native_clone and performance is not None and performance["phase"] == "plain" and
+                        if (not native_cue and performance is not None and performance["phase"] == "plain" and
                                 not any(word in direction for word in ("略快", "稍快", "略提速"))):
                             scope = None
                         key = _cue_key(role, text, direction, cue_weights, anchor, cue_model, scope)
@@ -1213,7 +1231,7 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
                             elif source.is_file() and not comparison:
                                 shutil.copyfile(source, raw)
                             elif backend is not None:
-                                if native_clone:
+                                if native_cue:
                                     backend.generate(text, raw, role, cue_model, anchor, direction, temp,
                                                      performance=performance)
                                 else:
@@ -1235,10 +1253,10 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
                             if anchor is None:
                                 # Direct Breeze keeps its historical first-cue
                                 # anchor behavior and immutable voice-bank format.
-                                anchors[identity] = (raw, text)
+                                anchors[role["id"]] = (raw, text)
                                 try:
                                     import_anchor(role, raw, text)
-                                    anchors[identity] = _load_anchor(role) or anchors[identity]
+                                    anchors[role["id"]] = _load_anchor(role) or anchors[role["id"]]
                                 except OSError:
                                     pass
                             gain = _number(role.get("gain"), 0, -18, 12)

@@ -179,6 +179,22 @@
     ]
   },
   "models": {
+    "voxcpm1": {
+      "label": "VoxCPM 0.5B",
+      "verified_at": "2026-11-17 Asia/Shanghai",
+      "verification": "Pinned v0.9.5 model spec and Hugging Face immutable tree LFS size/SHA256 matched a complete local GGUF download. Runtime family supports Chinese reference-audio cloning. GPU memory and speed require device-specific testing.",
+      "license": "Apache-2.0",
+      "family": "voxcpm1",
+      "file": {
+        "name": "voxcpm-0.5b-q8_0-audiovae-f16.gguf",
+        "size": 847888768,
+        "sha256": "c5cd54e0b011a1f5c43cce41f7deb24d2dfbd74b635fcc6b5229b57a4ec37d11",
+        "urls": [
+          "https://modelscope.cn/models/HereIsMark/audio.cpp-gguf/resolve/master/VoxCPM1-GGUF/voxcpm-0.5b-q8_0-audiovae-f16.gguf",
+          "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/7a103b33f04120535bdfe97b5f65b79d3c90d708/VoxCPM1-GGUF/voxcpm-0.5b-q8_0-audiovae-f16.gguf"
+        ]
+      }
+    },
     "indextts2": {
       "label": "IndexTTS 2",
       "license": "bilibili Model Use License",
