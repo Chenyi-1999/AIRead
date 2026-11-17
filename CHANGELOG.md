@@ -363,3 +363,9 @@
 
 - Codex 主代理按用户确认发布 Windows 1.7.0。对照 D 盘 123cc90e 源码归档逐字节检查 112 个发行文件，其余 CHANGELOG.md 仅追加记录；核对源码与安装包 ZIP 及归档内和 dist 的安装程序 SHA-256。安装程序 577738033 字节，SHA-256 1556e2c89e6bbbbe4d3d3a2998be76190a50db8c1e7ae801ef4cb4bd68e7a369。冻结版回归、迁移和模型验证情况见 20261117-011430-AIREAD-170-WINDOWS-VERIFIED。
 - 提交范围为本版 README、CHANGELOG、desktop 与 studio 的已验收源码、前端、打包配置和测试；独立制本技能及校读材料继续留在工作区。D:/A_GPT/AIRead-Desktop-QA/gitee-v1.7.0 存放七份 90 MiB 规格的 7-Zip 分卷、SHA256SUMS.txt 和 Windows安装说明.txt，7z t 通过。制作发布记录时尚未提交、推送或上传，计划在 Gitee 回读、恢复安装包并续记结果。
+
+## 2026-11-17 20:40:32 Asia/Shanghai · 20261117-204032-AIREAD-170-GITEE-PUBLISHED
+
+- Codex 主代理续记 20261117-200320-AIREAD-170-GITEE-PREPARE。源码提交 f3e190b2ded026c3949b639614db1ff9348532ca 已同步到 Gitee master 和 v1.7.0 标签。正式发行 https://gitee.com/star1999/airead/releases/tag/v1.7.0 已公开，发行编号 1320132，公开接口返回 prerelease=false。
+- Gitee 返回仓库附件总配额 1 GB。1.7.0 发布首尾两卷、Windows 下载器 ZIP、安装说明及 SHA256SUMS.txt，中间五卷从 1.6.0 发行下载，与 1.7.0 所需数据逐字节相同。保留 1.6.0 的全部附件。以公开地址回读七卷和三件辅助附件，校验全部散列，7-Zip 测试及解压通过。另在 Windows 空目录中从公开 ZIP 运行下载器，所得安装程序为 577738033 字节，SHA-256 为 1556e2c89e6bbbbe4d3d3a2998be76190a50db8c1e7ae801ef4cb4bd68e7a369，与 dist 和独立安装包归档一致。
+- 五件公开附件、离线恢复说明与验收记录归档到 D:/A_GPT/GPT-BackUp/GPT-AIRead/2026-11/GPT-AIRead__2026-11-17_203646__历史发布__Windows-1.7.0-Gitee发行附件__850dda81.zip，归档文件及成员校验通过，ZIP SHA-256 为 b96a6102aa65af3b8458ddc2f165699666b0f5178318a7ea7df3e63c5b2e13ff。使用下载器时，中间五卷依赖 1.6.0 公开附件；D 盘独立安装包可直接恢复。本次后续提交只改 CHANGELOG.md，发行已完成，未涉及应用服务器部署。
