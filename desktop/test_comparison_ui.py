@@ -1,10 +1,16 @@
 """Focused browser regression for model downloads and comparison listening."""
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import SimpleHTTPRequestHandler
 import json
+import os
 from pathlib import Path
 import threading
 
 from playwright.sync_api import sync_playwright, expect
+
+if not __package__:  # Support running this browser fixture directly.
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from studio.local_http import LocalHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "studio/web"
@@ -40,7 +46,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def test_comparison_and_optional_model_ui():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     role = {"id": "narrator", "name": "旁白", "voice": "清楚自然", "traits": "克制", "gender": "男",
@@ -190,6 +196,8 @@ def test_comparison_and_optional_model_ui():
             expect(page.locator('.desktop-book-list')).not_to_contain_text("可删除台本")
             page.locator("#desktop-books [data-desktop-close]").first.click()
             page.locator('[data-view="roles"]').click()
+            expect(page.locator('#desktop-cast')).to_be_hidden()
+            page.locator('#cast-studio-open').click()
             page.locator('#cast-refresh').click()
             expect(page.locator('.desktop-cast-role')).to_have_count(1)
             page.locator('[data-sample]').click()
@@ -223,7 +231,7 @@ def test_comparison_and_optional_model_ui():
             assert ('/desktop/batch/recast', {'bookId':'book-a','roleIds':['narrator'],'chapterRange':None}) in requests
             page.set_viewport_size({"width":390,"height":844})
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-            artifacts = Path('D:/A_GPT/AIRead-Desktop-QA/unified-workbench-ui')
+            artifacts = Path(os.environ.get("AIREAD_UI_ARTIFACTS") or Path('D:/A_GPT/AIRead-Desktop-QA/unified-workbench-ui'))
             artifacts.mkdir(parents=True,exist_ok=True)
             page.screenshot(path=str(artifacts/'roles-mobile.png'),full_page=True)
             page.set_viewport_size({"width":1440,"height":1000})

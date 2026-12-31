@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import stat
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import zipfile
@@ -87,6 +88,15 @@ class OptionalModelTests(unittest.TestCase):
         self.assertEqual(model.read_bytes(), self.payloads["indextts2.gguf"])
         self.assertFalse(self.manager._model_path("cosyvoice3").exists())
         self.assertEqual(self.manager.status()["indextts2"]["progress"], 1)
+        missing = self.manager.status()["cosyvoice3"]
+        self.assertTrue(missing["runtime_ready"])
+        self.assertGreater(missing["done"], 0)
+        self.assertEqual(missing["weight_bytes"], 0)
+        self.assertEqual(missing["weight_total_bytes"], len(self.payloads["cosyvoice3.gguf"]))
+        path = self.manager._model_path("cosyvoice3")
+        path.parent.mkdir(exist_ok=True)
+        path.with_name(path.name + ".part").write_bytes(self.payloads["cosyvoice3.gguf"][:7])
+        self.assertEqual(self.manager.status()["cosyvoice3"]["weight_bytes"], 7)
         with mock.patch.object(self.manager, "_install_runtime", side_effect=AssertionError("runtime downloaded twice")):
             self.install("cosyvoice3")
         self.assertIsNotNone(om.runtime_paths(self.root, "cosyvoice3"))
@@ -204,6 +214,68 @@ class OptionalModelTests(unittest.TestCase):
             self.assertIn("airead_range=3-9", request.full_url)
             self.assertEqual(request.get_header("Range"), "bytes=3-9")
         self.assertEqual(path.read_bytes(), b"0123456789")
+
+    def test_prioritize_only_reorders_checks_and_pause_is_per_model(self):
+        manager = self.manager
+        manager.directory.mkdir()
+        first, resume = threading.Event(), threading.Event()
+        order = []
+        real = manager._hash
+        def on_hash(path, item):
+            model = path.parent.name
+            if model in om.MODEL_IDS:
+                order.append(model)
+                if model == "indextts2":
+                    first.set()
+                    self.assertTrue(resume.wait(3))
+                    manager._check_cancel()
+                if model == "indextts25":
+                    raise OSError("this weight failed")
+            return real(path, item)
+        with mock.patch.object(manager, "_hash", side_effect=on_hash), mock.patch.object(manager, "_transfer") as net:
+            self.assertTrue(manager._launch(None))
+            self.assertTrue(first.wait(2))
+            try:
+                self.assertTrue(manager.prioritize("voxcpm1"))
+                self.assertFalse(manager.prioritize("indextts2"))
+                state = manager.status()
+                self.assertTrue(state["indextts2"]["local_check"])
+                self.assertEqual(state["voxcpm1"]["check_position"], 1)
+                manager.cancel("indextts2")
+                manager.cancel("cosyvoice3")
+                self.assertFalse(manager.prioritize("cosyvoice3"))
+            finally:
+                resume.set()
+                manager._thread.join(3)
+            net.assert_not_called()
+        self.assertEqual(order, ["indextts2", "voxcpm1", "indextts25"])
+        state = manager.status()
+        self.assertEqual(state["indextts2"]["phase"], "cancelled")
+        self.assertEqual(state["cosyvoice3"]["phase"], "cancelled")
+        self.assertEqual(state["indextts25"]["phase"], "error")
+        self.assertEqual(state["voxcpm1"]["phase"], "missing")
+        self.assertFalse(any(row.get("local_check") or row.get("install_busy") for row in state.values()))
+
+    def test_shared_runtime_progress_is_visible_separately_from_weights(self):
+        self.install("cosyvoice3")
+        manager = self.manager
+        manager._verified.clear()
+        actual = manager._hash
+        seen = []
+        def record(path, item):
+            result = actual(path, item)
+            seen.append(manager.status()["cosyvoice3"])
+            return result
+        with mock.patch.object(manager, "_hash", side_effect=record):
+            self.assertTrue(manager._launch(None))
+            manager._thread.join(3)
+        runtime = [state["runtime_check"] for state in seen if state.get("runtime_check")]
+        self.assertEqual([r["file_index"] for r in runtime], [1, 2, 3])
+        self.assertEqual(runtime[-1]["checked_bytes"], runtime[-1]["check_total_bytes"])
+        self.assertLess(runtime[0]["checked_bytes"], runtime[-1]["checked_bytes"])
+        self.assertFalse(seen[0]["ready"])
+        self.assertTrue(manager.status()["cosyvoice3"]["ready"])
+        self.assertNotIn("runtime_check", manager.status()["cosyvoice3"])
 
     def test_second_writer_fails_before_network(self):
         self.manager.directory.mkdir()

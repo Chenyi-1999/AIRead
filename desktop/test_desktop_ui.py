@@ -1,15 +1,21 @@
 """Loopback-only browser regression for the desktop overlay and draft safety."""
 import copy
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import SimpleHTTPRequestHandler
 import json
+import os
 from pathlib import Path
 import threading
 
 from playwright.sync_api import sync_playwright, expect
 
+if not __package__:  # Support running this browser fixture directly.
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from studio.local_http import LocalHTTPServer
+
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "studio/web"
-ARTIFACTS = Path("D:/A_GPT/AIRead-Desktop-QA/workflow-20261115")
+ARTIFACTS = Path(os.environ.get("AIREAD_UI_ARTIFACTS") or Path("D:/A_GPT/AIRead-Desktop-QA/workflow-20261115"))
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -43,7 +49,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 def run():
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     role = {"id": "narrator", "name": "旁白", "voice": "清楚自然", "traits": "平静",
@@ -182,9 +188,13 @@ def run():
             page.route("**/api/**", route_api)
             page.route("**/desktop/**", route_desktop)
             page.goto(origin)
+            expect(page.locator("#desktop-active-book")).to_have_text("第一部")
+            expect(page.locator("#desktop-models")).not_to_be_visible()
+            page.locator("#desktop-models-open").click()
             expect(page.locator("#desktop-models")).to_be_visible()
             expect(page.locator("#desktop-optional-model-list .desktop-optional-model").filter(has_text="Qwen3-TTS").locator(".desktop-subtle")).to_contain_text("未安装")
-            expect(page.locator("#desktop-models-title")).to_have_text("本地语音模型")
+            expect(page.locator("#desktop-models-title")).to_have_text("本地模型")
+            expect(page.locator(".desktop-optional-models h3")).to_have_text("配音模型")
             expect(page.locator("#model-select option")).to_have_count(1)
             expect(page.locator("#model-help")).to_contain_text("使用本机 Qwen3-TTS 合成")
             expect(page.locator("#footer-model")).to_have_text("Qwen3-TTS · 本机配音")
@@ -216,6 +226,8 @@ def run():
             page.keyboard.press("Escape")
             expect(page.locator("#desktop-models")).not_to_be_visible()
             expect(page.locator('#desktop-active-book')).to_have_text('第一部')
+            expect(page.locator("#desktop-batch-toggle")).to_have_attribute("aria-expanded", "false")
+            page.locator("#desktop-batch-toggle").click()
             expect(page.locator('#desktop-batch-start')).to_have_text('开始整书配音')
             expect(page.locator('#desktop-range-start option')).to_have_count(1)
             expect(page.locator('#desktop-range-end option')).to_have_count(1)
@@ -405,6 +417,8 @@ def run():
             page.locator('#desktop-books-open').click()
             page.locator('[data-book-id="first"]').click()
             expect(page.locator('#desktop-books')).not_to_be_visible()
+            if not page.locator("#desktop-batch-mode").is_visible():
+                page.locator("#desktop-batch-toggle").click()
             page.locator('#desktop-batch-mode').select_option('range')
             page.locator('#desktop-range-start-search').fill('50')
             page.locator('#desktop-range-end-search').fill('80')
@@ -510,6 +524,8 @@ def run():
             expect(page.locator('#desktop-books')).not_to_be_visible()
             expect(page.locator('#desktop-batch-mode')).to_have_value('all')
             expect(page.locator('#desktop-batch-model')).to_have_value('script')
+            expect(page.locator('#desktop-batch-toggle')).to_have_attribute('aria-expanded', 'false')
+            page.locator('#desktop-batch-toggle').click()
             page.locator('#desktop-batch-mode').select_option('range')
             page.locator('#desktop-range-start-search').fill('50')
             expect(page.locator('#desktop-range-start')).to_have_value('')
@@ -519,6 +535,12 @@ def run():
             page.locator('#desktop-range-end-search').fill('后卷标题')
             page.locator('#desktop-range-end').select_option('excerpt-392')
             expect(page.locator('#desktop-range-summary')).to_contain_text('共 3 章（含首尾）')
+            expect(page.locator('#desktop-announcement')).to_be_visible()
+            assert page.locator('#desktop-announcement').evaluate("""el => {
+              const rect = el.getBoundingClientRect()
+              return rect.top >= document.querySelector('.desktop-book-context').getBoundingClientRect().bottom &&
+                     rect.bottom <= document.querySelector('#desktop-batch').getBoundingClientRect().top
+            }"""), 'book status overlaps production controls on mobile'
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'range controls overflow narrow screen'
             page.screenshot(path=str(ARTIFACTS / 'range-mobile.png'), full_page=True)
             page.locator('#desktop-books-open').click()
@@ -535,6 +557,7 @@ def run():
             page.evaluate('localStorage.clear()')
             status['batch'].update(chapterRange=None, rangeRecoveryRequired=True, phase='paused')
             page.reload()
+            expect(page.locator('#desktop-batch-toggle')).to_have_attribute('aria-expanded', 'true')
             expect(page.locator('#desktop-batch-mode')).to_have_value('')
             expect(page.locator('#desktop-range-summary')).to_contain_text('上次范围记录无法恢复')
             expect(page.locator('#desktop-batch-start')).to_be_disabled()

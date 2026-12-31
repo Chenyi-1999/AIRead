@@ -14,6 +14,7 @@ import uuid
 from contextlib import ExitStack, contextmanager
 
 from studio.server import APIError
+from desktop.audio_export import default_directory, output_directory, project_root
 
 
 class Storage:
@@ -22,6 +23,7 @@ class Storage:
     def __init__(self, home):
         self.home = Path(home).resolve()
         self.file = self.home / "storage.json"
+        self.output = default_directory(self.home)
         defaults = {"workspace": self.home / "books", "models": Path(os.environ.get("AIREAD_MODELS") or self.home / "models"),
                     "browser": self.home / "browser", "logs": self.home / "logs"}
         self.paths = {key: Path(value).resolve() for key, value in defaults.items()}
@@ -32,6 +34,8 @@ class Storage:
             saved = json.loads(self.file.read_text(encoding="utf-8"))
             self.paths.update({k: Path(v).resolve() for k, v in saved["paths"].items() if k in defaults})
             self.pending = saved.get("pendingPaths")
+            if isinstance(saved.get("outputDir"), str):
+                self.output = Path(saved["outputDir"])
             adoptions = saved.get("pendingAdoptions")
             if isinstance(adoptions, dict):
                 self.pending_adoptions = {k: v for k, v in adoptions.items()
@@ -39,12 +43,15 @@ class Storage:
 
     def status(self):
         return {"paths": {k: str(v) for k, v in self.paths.items()},
-                "pendingPaths": self.pending, "pendingRestart": self.pending is not None, "error": self.error}
+                "outputDir": str(self.output), "pendingPaths": self.pending, "pendingRestart": self.pending is not None, "error": self.error}
 
-    def _save(self, paths, pending, adoptions=None):
+    def output_directory(self):
+        return output_directory(self.output, [*self.paths.values(), *(self.pending or {}).values()])
+
+    def _save(self, paths, pending, adoptions=None, output=None):
         from desktop.workspace import write_json
         write_json(self.file, {"paths": {k: str(v) for k, v in paths.items()}, "pendingPaths": pending,
-                               "pendingAdoptions": adoptions or {}})
+                               "pendingAdoptions": adoptions or {}, "outputDir": str(output or self.output)})
         locator = self.home / "model-path.txt"
         temporary = locator.with_suffix(".tmp")
         try:
@@ -70,7 +77,7 @@ class Storage:
             if dest.exists() and not dest.is_dir():
                 raise APIError(400, "选择的位置不是文件夹。")
             if key == "models" and dest != self.paths[key] and dest.is_dir() and any(dest.iterdir()):
-                if not any(dest.glob("*.gguf")) and not (dest / "optional").is_dir():
+                if not any(dest.glob("*.gguf")) and not any((dest / folder).is_dir() for folder in ("optional", "reading")):
                     raise APIError(409, "请选择空文件夹，或包含 GGUF 模型的专用文件夹。")
             if (dest != self.paths[key] and dest.is_dir() and any(dest.iterdir()) and key != "models"
                     and not (key == "workspace" and self._library(dest))):
@@ -102,7 +109,7 @@ class Storage:
         except (OSError, ValueError, KeyError, TypeError):
             return False
 
-    def schedule(self, values):
+    def schedule(self, values, *, output=None):
         if values is None:
             self._save(self.paths, None)
             self.pending, self.pending_adoptions, self.error = None, {}, ""
@@ -112,7 +119,16 @@ class Storage:
         adoptions = {k: str(v) for k, v in validated.items()
                      if k in ("workspace", "models") and v != self.paths[k]
                      and v.is_dir() and any(v.iterdir())}
-        self._save(self.paths, pending, adoptions)
+        directory = output_directory(self.output if output is None else output,
+                                     [*self.paths.values(), *validated.values()])
+        if output is not None:
+            directory.mkdir(parents=True, exist_ok=True)
+            # Check write access before switching the destination.
+            import tempfile
+            with tempfile.TemporaryFile(dir=directory):
+                pass
+        self._save(self.paths, pending, adoptions, output=directory)
+        self.output = directory
         self.pending = pending
         self.pending_adoptions = adoptions
         self.error = ""
@@ -121,7 +137,11 @@ class Storage:
     def locked(self):
         """The same library has one owner even when configuration homes differ."""
         from studio.server import single_instance
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "AIReadStudio" / "storage-locks"
+        # Direct EXE launch and the portable project shortcut must use
+        # the same lock directory, including after updating an installation.
+        root = project_root(self.home)
+        profile = root / "Data" if root else Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        base = profile / "AIReadStudio" / "storage-locks"
         current = str(self.paths["workspace"])
         destination = str(Path(self.pending["workspace"]).resolve()) if self.pending else current
         with ExitStack() as stack:
@@ -145,7 +165,7 @@ class Storage:
                     self.validate(self.pending)
                     roots = {self.paths["models"], Path(self.pending["models"])}
                     for root in sorted(roots):
-                        for folder in (root, root / "optional"):
+                        for folder in (root, root / "optional", root / "reading"):
                             if folder.is_dir():
                                 locks.enter_context(_DirectoryLock(folder))
                 self.apply_pending()

@@ -25,6 +25,60 @@ class Response(io.BytesIO):
         return self.url
 
 
+class DiskTurns(unittest.TestCase):
+    def test_waiting_file_cancels_without_blocking_other_volume_or_next_reader(self):
+        volume, other = object(), object()
+        cancel, entered = threading.Event(), threading.Event()
+        order, states = [], []
+        def check():
+            if cancel.is_set():
+                raise mm._Cancelled()
+        def wait(blocked):
+            states.append(blocked)
+            if blocked:
+                entered.set()
+        def background():
+            try:
+                with mm._disk_turn(volume, check, wait):
+                    order.append("unexpected")
+            except mm._Cancelled:
+                order.append("cancelled")
+        with mm._disk_turn(volume, lambda: None, lambda _: None):
+            worker = threading.Thread(target=background, daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(2))
+            with mm._disk_turn(other, lambda: None, lambda _: None):
+                order.append("different volume")
+            cancel.set()
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+        with mm._disk_turn(volume, lambda: None, lambda _: None):
+            order.append("last")
+        self.assertEqual(order, ["different volume", "cancelled", "last"])
+        self.assertEqual(states, [True, False])
+        self.assertNotIn(volume, mm._read_queues)
+
+    def test_interrupted_owner_releases_turn_and_no_status_under_locks(self):
+        volume = object()
+        waiting, events = threading.Event(), []
+        def update(blocked):
+            events.append(blocked)
+            if blocked:
+                waiting.set()
+        def background():
+            with mm._disk_turn(volume, lambda: None, update):
+                events.append("read")
+        with self.assertRaises(OSError):
+            with mm._disk_turn(volume, lambda: None, lambda _: None):
+                worker = threading.Thread(target=background, daemon=True)
+                worker.start()
+                self.assertTrue(waiting.wait(2))
+                raise OSError("disk error")
+        worker.join(2)
+        self.assertEqual(events, [True, False, "read"])
+        self.assertNotIn(volume, mm._read_queues)
+
+
 class ModelTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

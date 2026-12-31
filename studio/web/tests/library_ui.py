@@ -2,13 +2,19 @@
 import copy
 import functools
 import json
+import os
 from pathlib import Path
 import threading
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import SimpleHTTPRequestHandler
 from playwright.sync_api import sync_playwright, expect
 
+if not __package__:  # Support running this browser fixture directly.
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from studio.local_http import LocalHTTPServer
+
 WEB = Path(__file__).resolve().parents[1]
-ARTIFACTS = WEB / "tests" / "artifacts"
+ARTIFACTS = Path(os.environ.get("AIREAD_UI_ARTIFACTS") or WEB / "tests" / "artifacts")
 SEED = json.loads((WEB.parent / "seed.json").read_text(encoding="utf-8"))
 
 class QuietHandler(SimpleHTTPRequestHandler):
@@ -16,9 +22,9 @@ class QuietHandler(SimpleHTTPRequestHandler):
         pass
 
 def run():
-    ARTIFACTS.mkdir(exist_ok=True)
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
     handler = functools.partial(QuietHandler, directory=str(WEB))
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server = LocalHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     library = {"id": "novel", "title": "没钱修什么仙", "activeChapterId": "chapter-1", "chapters": [

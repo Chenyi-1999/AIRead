@@ -23,8 +23,9 @@ import uuid
 import wave
 
 try:
-    from . import prosody as scene_prosody
+    from . import acting, prosody as scene_prosody
 except ImportError:
+    import acting
     import prosody as scene_prosody
 
 
@@ -40,6 +41,7 @@ TRUE_PEAK_DBTP = -1.5
 CUE_LU_TOLERANCE = 0.45
 RENDER_VERSION = 3
 QWEN_MIX_VERSION = 1
+RUBBERBAND_MIX_VERSION = 2
 QWEN_EDGE_SILENCE_SECONDS = 0.45
 QWEN_EDGE_THRESHOLD = 64
 QWEN_EDGE_HEADROOM_SECONDS = 0.12
@@ -434,9 +436,12 @@ def _delivery_filter(speed, pitch, rubberband):
     if not pitch:
         return "atempo=%.5f" % speed, 0.0, "none"
     if rubberband:
+        # Rubber Band smoothing can emit a short burst on flush, even after
+        # hundreds of milliseconds of silence. Keep the pitch and formants
+        # but disable smoothing instead of cutting the last phoneme.
         ratio = 2 ** (pitch / 12)
         return ("rubberband=tempo=%.5f:pitch=%.8f:formant=preserved:pitchq=quality:"
-                "transients=mixed:detector=soft:smoothing=on" % (speed, ratio), pitch,
+                "transients=mixed:detector=soft:smoothing=off" % (speed, ratio), pitch,
                 "rubberband-formant-preserved")
     # Older local FFmpeg builds lack librubberband. A <=0.3-semitone sample-rate
     # shift plus reciprocal time correction keeps tempo independent and limits
@@ -532,8 +537,10 @@ def _cue_key(role, text, direction, model_stamp, anchor, model_choice, performan
              "gain": _number(role.get("gain"), 0, -18, 12)}
     if model_choice == "qwen3":
         value["qwenMixVersion"] = QWEN_MIX_VERSION
-    if model_choice in ("qwen3", *NATIVE_CLONE_MODELS) and performance is not None:
+    if performance is not None and (model_choice in ("qwen3", *NATIVE_CLONE_MODELS) or performance.get("emotion")):
         value["performance"] = performance
+        if performance.get("pitchMethod") == "rubberband-formant-preserved":
+            value["rubberbandMixVersion"] = RUBBERBAND_MIX_VERSION
     if model_choice not in ("zipvoice", "qwen3"):
         value["instruction"] = _instruction(profile, direction)
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
@@ -1042,9 +1049,10 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
             raise RuntimeError("Breeze runtime or selected model is not installed")
         weights = _model_stamp([model, binary])
     ffmpeg = ffmpeg_binary()
-    plans = scene_prosody.plan(all_lines, by_id) if expressive else []
+    use_plan = expressive or any(line.get("emotion", "auto") != "auto" for line in lines)
+    plans = scene_prosody.plan(all_lines, by_id) if use_plan else []
     plans_by_id = {str(line["id"]): plan for line, plan in zip(all_lines, plans)}
-    rubberband = _rubberband_available(ffmpeg) if expressive else False
+    rubberband = _rubberband_available(ffmpeg) if use_plan else False
     cues, text_size = [], 0
     for line in lines:
         if not isinstance(line, dict) or line.get("role") not in by_id:
@@ -1057,12 +1065,15 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
         # ZipVoice receives full sentences/paragraphs. Only long inputs split;
         # adjacent short sentences stay together to avoid tiny synthesis units.
         spoken = _spoken_text(text)
-        performance = plans_by_id[str(line["id"])] if expressive else None
+        performance = plans_by_id.get(str(line["id"]))
+        if not expressive and performance and not performance.get("emotion"):
+            performance = None
         binding = state.get("roleBindings", {}).get(line["role"], {}) if backend is not None else {}
         selected = binding.get("model", model_choice)
         whole_take = _cache_dir().parent / "reviewed-takes" / (
             reviewed_key(by_id[line["role"]], spoken, direction, selected) + ".wav")
-        if not binding and not comparison and performance is not None and performance["delivery"] in ("auto", "plain") and whole_take.is_file():
+        if (not binding and not comparison and performance is not None and not performance.get("emotion")
+                and performance["delivery"] in ("auto", "plain") and whole_take.is_file()):
             # A human-approved whole take outranks inferred internal beats.
             performance = dict(performance, phase="plain", reviewedWholeTake=True)
             groups = [(spoken, "plain")]
@@ -1152,6 +1163,11 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
                             # direction into excessive speed. Keep within 12%.
                             tempo = max(0.90, min(1.12, scene_tempo + (tempo - 1) * 0.25))
                             pause_scale = max(0.55, min(1.35, scene_pause * pause_scale))
+                    binding = state.get("roleBindings", {}).get(role["id"], {}) if backend is not None else {}
+                    cue_model = binding.get("model", model_choice)
+                    if performance and performance.get("emotion"):
+                        tempo, pitch, pause_scale = acting.mix(
+                            performance, tempo, pitch, pause_scale, cue_model)
                     speed = _number(role.get("speed"), 1, 0.65, 1.6) * tempo
                     effect, applied_pitch, pitch_method = _delivery_filter(speed, pitch, rubberband)
                     pause = (_number(role.get("pause"), 280, 0, 2500) / 1000 * pause_scale) if last_part else 0.09 * pause_scale
@@ -1167,17 +1183,17 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
                         pause = max(pause, 0.45 if any(mark in text for mark in "。！？…!?；;") else 0.2)
                     else:
                         anchor = anchors[role["id"]]
-                        binding = state.get("roleBindings", {}).get(role["id"], {}) if backend is not None else {}
-                        cue_model = binding.get("model", model_choice)
                         native_cue = cue_model in NATIVE_CLONE_MODELS
                         cue_weights = weights[cue_model] if clone_mode else weights
-                        if clone_mode and not native_cue and not comparison and not binding:
+                        if (clone_mode and not native_cue and not comparison and not binding
+                                and not (performance or {}).get("emotion")):
                             anchor, reference_style = _expressive_reference(identity, direction, anchor)
                             if reference_style:
                                 record["referenceStyle"] = reference_style
                         record["renderer"] = cue_model
                         take = _cache_dir().parent / "reviewed-takes" / (reviewed_key(role, text, direction, cue_model) + ".wav")
-                        reviewed = take.is_file() and not comparison and not binding
+                        reviewed = (take.is_file() and not comparison and not binding
+                                    and not (performance or {}).get("emotion"))
                         if reviewed and performance is not None and performance["delivery"] in ("auto", "plain"):
                             performance = dict(performance, phase="plain")
                             tempo, pause_scale = _prosody(direction)
@@ -1191,9 +1207,12 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
                         # cache. New pacing words and every expressive phase
                         # have a separate scope; returning to plain may safely
                         # reuse the old unshifted audio after context changes.
-                        if (not native_cue and performance is not None and performance["phase"] == "plain" and
+                        if (not native_cue and performance is not None and not performance.get("emotion")
+                                and performance["phase"] == "plain" and
                                 not any(word in direction for word in ("略快", "稍快", "略提速"))):
                             scope = None
+                        if pitch_method == "rubberband-formant-preserved":
+                            record["rubberbandMixVersion"] = RUBBERBAND_MIX_VERSION
                         key = _cue_key(role, text, direction, cue_weights, anchor, cue_model, scope)
                         if comparison:
                             # A fresh comparison cannot replace a normal cue's
@@ -1378,9 +1397,10 @@ def render(state, kind, line_id, job_dir, progress, backend=None):
         metrics = {"integratedLufs": output_measurement["input_i"], "truePeakDbtp": output_measurement["input_tp"],
                    "loudnessTargetLufs": TARGET_LUFS, "manualGainPreserved": manual_gain,
                    "cueCount": len(cues), "cacheHits": cache_hits, "model": model_choice}
-        if expressive:
+        if use_plan:
             metrics.update(prosodyVersion=scene_prosody.VERSION,
-                           expressiveCueCount=sum(record.get("phase", "plain") != "plain" for record in qc),
+                           expressiveCueCount=sum(record.get("phase", "plain") != "plain" or bool(record.get("emotion")) for record in qc),
+                           emotionCueCount=sum(bool(record.get("emotion")) for record in qc),
                            deliveryPhases={phase: sum(record.get("phase") == phase for record in qc)
                                            for phase in scene_prosody.SETTINGS},
                            pitchProcessor="rubberband-formant-preserved" if rubberband else "sample-rate-bounded-fallback")

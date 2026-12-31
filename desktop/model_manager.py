@@ -7,6 +7,7 @@ Status polling never performs network access or hashes a multi-GB file.
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager, ExitStack
 import hashlib
 from http.client import HTTPException
 import json
@@ -15,9 +16,75 @@ from pathlib import Path
 import re
 import stat
 import threading
+import time
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+_read_lock = threading.Lock()
+_read_queues = {}
+
+
+@contextmanager
+def _disk_turn(volume, check_cancel, waiting):
+    """One slow sequential background read at a time, in arrival order."""
+    ticket = threading.Event()
+    with _read_lock:
+        queue = _read_queues.setdefault(volume, [])
+        queued = bool(queue)
+        if not queued:
+            ticket.set()
+        queue.append(ticket)
+    try:
+        if queued:
+            waiting(True)
+        while not ticket.wait(.1):
+            check_cancel()
+        check_cancel()
+        if queued:
+            waiting(False)
+            queued = False
+        yield
+    finally:
+        with _read_lock:
+            queue.remove(ticket)
+            if queue:
+                queue[0].set()
+            else:
+                del _read_queues[volume]
+        if queued:
+            waiting(False)
+
+
+def _file_digest(path, check_cancel, report, *, waiting=None):
+    """Report bytes read, independent of bytes downloaded or approved."""
+    result = hashlib.sha256()
+    checked = 0
+    start = time.monotonic()
+    next_at = start + .20
+    with path.open("rb") as stream, ExitStack() as resources:
+        while True:
+            check_cancel()
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            result.update(chunk)
+            checked += len(chunk)
+            if time.monotonic() >= next_at:
+                report(checked)
+                # Only slow, long startup checks share a turn. Fast volumes,
+                # small files, interactive installs and polling stay independent.
+                if waiting is not None:
+                    if checked < (100 << 20) * (time.monotonic() - start):
+                        info = os.fstat(stream.fileno())
+                        if info.st_size - checked > (32 << 20):
+                            resources.enter_context(_disk_turn(info.st_dev, check_cancel, waiting))
+                    waiting = None
+                next_at = time.monotonic() + .20
+    report(checked)
+    check_cancel()
+    return result.hexdigest()
 
 
 class _Cancelled(Exception):
@@ -130,6 +197,12 @@ class Models:
     def status(self):
         with self._mutex:
             result = copy.deepcopy(self._state)
+            if result["phase"] != "verifying":
+                result.pop("checked_bytes", None)
+                result.pop("check_total_bytes", None)
+                result.pop("disk_wait", None)
+            if result["phase"] not in ("checking", "verifying"):
+                result.pop("local_check", None)
             rows = []
             for item in self.files:
                 path = self.directory / item["name"]
@@ -155,7 +228,7 @@ class Models:
             if self._thread and self._thread.is_alive():
                 return False
             self._cancel.clear()
-            self._state.update(phase="checking", error="", current_file="", ready=False)
+            self._state.update(phase="checking", error="", current_file="", ready=False, local_check=not download)
             self._thread = threading.Thread(target=self._run, args=(download,), daemon=True,
                                             name="AIRead-models")
             self._thread.start()
@@ -177,18 +250,13 @@ class Models:
         info = _regular(path)
         if info is None or info.st_size != item["size"]:
             return False
-        self._set(phase="verifying", current_file=item["name"])
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            while True:
-                self._check_cancel()
-                chunk = stream.read(1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-        if self._identity(info) != self._identity(_regular(path)):
+        self._set(phase="verifying", current_file=item["name"], checked_bytes=0, check_total_bytes=item["size"])
+        wait = (lambda blocked: self._set(disk_wait=blocked)) if self._state.get("local_check") else None
+        digest = _file_digest(path, self._check_cancel, lambda n: self._set(checked_bytes=n), waiting=wait)
+        after = _regular(path)
+        if not after or self._identity(info) != self._identity(after):
             raise RuntimeError("校验期间模型文件发生变化：" + item["name"])
-        return digest.hexdigest() == item["sha256"]
+        return digest == item["sha256"]
 
     def _run(self, download):
         try:

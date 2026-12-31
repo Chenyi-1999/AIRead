@@ -33,6 +33,10 @@ class DesktopRenderer:
         adapter = self._last_adapter or self._tts
         return getattr(adapter, "last_device", None)
 
+    @property
+    def device_note(self):
+        return getattr(getattr(self._last_adapter, "placement", None), "note", "")
+
     def _synthesize(self, adapter, *args, **kwargs):
         # Voice preparation and rendering share the same lock even across
         # multiple workspaces/adapters; Qwen and optional models never overlap.
@@ -64,7 +68,7 @@ class DesktopRenderer:
 
     def ensure_ready(self, model):
         if model not in ("qwen3", *engine.NATIVE_CLONE_MODELS):
-            raise RuntimeError("桌面版请使用 Qwen3、IndexTTS2、IndexTTS2.5 或 CosyVoice3")
+            raise RuntimeError("请在「本地模型」中选择已就绪的配音模型。")
         device = os.environ.get("AIREAD_DEVICE", "auto").lower()
         if device not in ("auto", "cpu", "cuda"):
             raise RuntimeError("本机计算设备仅支持 auto、cpu 或 cuda")
@@ -135,7 +139,7 @@ class DesktopRenderer:
 
     def generate(self, text, output, role, model, anchor, direction, temp, performance=None):
         if anchor is None:
-            raise RuntimeError("Qwen3 合成需要已绑定人物设定的参考音")
+            raise RuntimeError("合成需要角色参考音，请先在「全书角色」中准备或导入声线。")
         if model in engine.NATIVE_CLONE_MODELS:
             self._synthesize(self.native, text, output, role=role, model=model,
                                    reference=anchor[0], reference_text=anchor[1],

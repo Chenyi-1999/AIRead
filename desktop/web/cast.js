@@ -10,7 +10,20 @@ export function mountCast({save, ask, getBookId, getModel, getModels, getRange, 
   <div class="desktop-cast-controls"><label>角色范围<select id="cast-scope"><option value="all">全书</option><option value="chapter">当前章节</option><option value="range">工作台所选章节范围</option></select></label><label>批量生成模型<select id="cast-model" aria-label="批量生成模型"></select></label><label><input type="checkbox" id="cast-missing">仅未试配角色</label><button class="button subtle" id="cast-check-all">全选</button><button class="button subtle" id="cast-check-none">清空勾选</button></div>
   <div class="desktop-cast-actions"><button class="button primary" id="cast-start">试配勾选角色</button><button class="button" id="cast-stop" hidden>暂停试配</button><button class="button" id="cast-resume" hidden title="继续上次未完成角色，沿用任务中已选的模型">继续上次试配</button><button class="button" id="cast-adopt-all">采用已就绪候选</button><button class="button" id="cast-recast">更新受影响章节</button></div>
   <p id="cast-status" class="desktop-subtle" role="status"></p><p id="cast-error" class="desktop-error" role="alert" hidden></p><div id="cast-roles" class="desktop-cast-roles"></div>`;
-  $('#roles-grid').before(section);
+  const directory = $('#roles-directory');
+  const tab = $('#cast-studio-open');
+  const visible = () => !$('#roles-view').hidden && !section.hidden;
+  if (directory && tab) {
+    directory.after(section);
+    section.hidden = true;
+    $('#roles-mode').hidden = false;
+  } else $('#roles-grid').before(section);
+  let focusedRole = '';
+  const focusNote = document.createElement('div');
+  focusNote.id = 'cast-single';
+  focusNote.hidden = true;
+  focusNote.innerHTML = '<strong></strong><button type="button" class="text-button" id="cast-show-all">返回批量试配</button>';
+  section.querySelector('.desktop-cast-controls').before(focusNote);
   let bookId = '', operationBook = '', roles = [], state = {}, pending = false, dirtyScope = true, key = '', lastRead = 0, reading = false, loadRequested = true, batchModel = '', loadedScope = '', observedScope = '';
   const chosen = new Set(), references = new Map(), samples = new Map(), roleModels = new Map();
   const inSection = selector => section.querySelector(selector);
@@ -70,7 +83,10 @@ export function mountCast({save, ask, getBookId, getModel, getModels, getRange, 
     state = {...state,...result};
     loadedScope = selectedScope;
     dirtyScope = false; loadRequested = false; chosen.clear();
-    roles.filter(role=>!preserveSelection || previousSelection.has(role.id)).forEach(role=>chosen.add(role.id)); key = '';
+    roles.filter(role=>focusedRole ? role.id === focusedRole :
+      !preserveSelection || previousSelection.has(role.id)).forEach(role=>chosen.add(role.id));
+    if (focusedRole && !chosen.size) failure(new Error('未找到这个角色的代表句。请先在章节剧本中分配台词，再试配。'));
+    key = '';
   }
   const candidateFor = role => {
     if (dirtyScope || !role.signature) return null;
@@ -85,6 +101,8 @@ export function mountCast({save, ask, getBookId, getModel, getModels, getRange, 
   function render() {
     checkScope();
     const blocked = pending || busy();
+    if (tab) $('#cast-task-note').hidden = !state.active;
+    if (section.hidden) return;
     if (!batchModel && !$('#roles-view').hidden) {
       const recommended = models().find(model=>model.id===getModel() && model.ready);
       batchModel = recommended?.id || models().find(model=>model.ready)?.id || getModel() || '';
@@ -103,12 +121,20 @@ export function mountCast({save, ask, getBookId, getModel, getModels, getRange, 
     const ready = readyCandidates();
     inSection('#cast-adopt-all').disabled = blocked || !ready.length;
     inSection('#cast-recast').disabled = blocked || dirtyScope || !chosen.size;
-    inSection('#cast-status').textContent = dirtyScope ? '设置或台本已调整，点击「载入角色」重新核对代表句和候选声线。' : `${roles.length} 位角色 · 已勾选 ${chosen.size} 位${state.phase ? ' · '+(labels[state.phase] || state.phase) : ''}`;
-    const markup = JSON.stringify([roles,state.candidates,state.adoptions,state.history,dirtyScope,batchModel,Object.fromEntries(roleModels),Object.fromEntries(references),[...chosen],models()]);
+    const single = roles.find(role => role.id === focusedRole);
+    focusNote.hidden = !focusedRole;
+    focusNote.querySelector('strong').textContent = single ? `单人试配 · ${single.name}` : '单人试配';
+    for (const selector of ['.desktop-cast-controls','#cast-start','#cast-adopt-all']) {
+      inSection(selector).hidden = !!focusedRole;
+    }
+    inSection('#cast-status').textContent = dirtyScope ? (pending ? '正在载入本书角色…' : '设置或台本已调整，点击「载入角色」重新核对代表句和候选声线。') :
+      `${focusedRole ? '只处理当前角色' : roles.length + ' 位角色'} · 已勾选 ${chosen.size} 位${state.phase ? ' · '+(labels[state.phase] || state.phase) : ''}`;
+    const markup = JSON.stringify([roles,state.candidates,state.adoptions,state.history,dirtyScope,batchModel,Object.fromEntries(roleModels),Object.fromEntries(references),[...chosen],models(),focusedRole]);
     if (key === markup) return;
     key = markup;
     const fragment = document.createDocumentFragment();
     for (const role of roles) {
+      if (focusedRole && role.id !== focusedRole) continue;
       const row = document.createElement('article'); row.className = 'desktop-cast-role'; row.dataset.roleId = role.id;
       const candidate = candidateFor(role);
       const adopted = adoptionFor(role);
@@ -117,7 +143,19 @@ export function mountCast({save, ask, getBookId, getModel, getModels, getRange, 
       row.querySelector('[data-cast-select]').onchange = e=>{e.target.checked?chosen.add(role.id):chosen.delete(role.id); render();};
       const modelControls = document.createElement('div');
       modelControls.className = 'desktop-cast-role-model';
-      modelControls.innerHTML = `<label>生成模型<select data-role-model aria-label="${safe(role.name)}生成模型"><option value="">跟随批量 · ${safe(modelName(batchModel))}</option>${modelOptions(roleModels.get(role.id))}</select></label><button class="button" data-role-start ${dirtyScope || !models().some(model=>model.id===modelFor(role) && model.ready)?'disabled':''}>生成此角色候选</button><span class="desktop-subtle">${adopted?'当前声线 · '+safe(modelName(adopted.model)):'当前声线 · 台本原声线'}</span>`;
+      const modelId = modelFor(role);
+      const modelReady = models().some(model => model.id === modelId && model.ready);
+      const reasonId = `cast-unavailable-${fragment.childElementCount}`;
+      modelControls.innerHTML = `<label>生成模型<select data-role-model aria-label="${safe(role.name)}生成模型">
+        <option value="">跟随批量 · ${safe(modelName(batchModel))}</option>${modelOptions(roleModels.get(role.id))}</select></label>
+        <button class="button" data-role-start ${dirtyScope || !modelReady ? 'disabled' : ''}
+          ${!modelReady ? `aria-describedby="${reasonId}"` : ''}>生成此角色候选</button>
+        ${modelReady ? '' : `<div class="cast-model-missing"><span id="${reasonId}">${safe(modelName(modelId) || '所选模型')} 未就绪</span>
+          <button class="button" data-cast-manage aria-haspopup="dialog">管理模型</button></div>`}
+        <span class="desktop-subtle">${adopted?'当前声线 · '+safe(modelName(adopted.model)):'当前声线 · 台本原声线'}</span>`;
+      modelControls.querySelector('[data-cast-manage]')?.addEventListener('click', () => {
+        document.querySelector('#desktop-models-open')?.click();
+      });
       row.querySelector('.desktop-cast-role-heading').after(modelControls);
       modelControls.querySelector('[data-role-model]').value = roleModels.get(role.id) || '';
       modelControls.querySelector('[data-role-model]').onchange = event=>{
@@ -164,11 +202,15 @@ export function mountCast({save, ask, getBookId, getModel, getModels, getRange, 
     });
   }
   window.addEventListener('airead:script-changed',reloadRoles);
+  inSection('#cast-show-all').onclick=()=>{
+    focusedRole='';key='';render();
+    inSection('#cast-model').focus({preventScroll:true});
+  };
   inSection('#cast-model').onchange=event=>{batchModel=event.target.value;key='';if(inSection('#cast-missing').checked)reloadRoles();else render();};
-  inSection('#cast-check-all').onclick=()=>{roles.forEach(role=>chosen.add(role.id));key='';render();};
+  inSection('#cast-check-all').onclick=()=>{focusedRole='';roles.forEach(role=>chosen.add(role.id));key='';render();};
   inSection('#cast-check-none').onclick=()=>{chosen.clear();key='';render();};
   inSection('#cast-refresh').onclick = ()=>act(selectRoles);
-  for (const field of ['#cast-scope','#cast-missing']) inSection(field).onchange=reloadRoles;
+  for (const field of ['#cast-scope','#cast-missing']) inSection(field).onchange=()=>{focusedRole='';reloadRoles();};
   inSection('#cast-start').onclick = ()=>startRoles([...chosen]);
   inSection('#cast-resume').onclick = ()=>act(async()=>{state=await api('/resume',{});key='';});
   inSection('#cast-stop').onclick = async()=>{try{state=await api('/stop',{});key='';render();}catch(exc){failure(exc);}};
@@ -184,16 +226,59 @@ export function mountCast({save, ask, getBookId, getModel, getModels, getRange, 
     const res=await fetch('/desktop/batch/recast',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-AIRead-Book':getBookId()},body:JSON.stringify({bookId:getBookId(),roleIds:[...chosen],chapterRange})});
     const r=await res.json();if(!res.ok)throw new Error(r.error||'更新章节失败');
   });
-  document.querySelector('[data-view="roles"]')?.addEventListener('click',()=>{checkScope();if(dirtyScope && !pending && !busy())act(selectRoles);});
+  function mode(casting) {
+    if (!tab) return;
+    section.hidden = !casting;
+    directory.hidden = casting;
+    $('#add-role-page').hidden = casting;
+    $('#cast-directory-open').setAttribute('aria-pressed', String(!casting));
+    tab.setAttribute('aria-pressed', String(casting));
+    if (!casting) {
+      for (const player of section.querySelectorAll('audio')) player.pause();
+      return;
+    }
+    checkScope();
+    render();
+    if (dirtyScope && !pending && !busy()) act(selectRoles);
+  }
+  if (tab) {
+    $('#cast-directory-open').onclick = () => mode(false);
+    tab.onclick = () => {focusedRole = ''; key = ''; mode(true);};
+    directory.addEventListener('click', event => {
+      const button = event.target.closest('[data-cast-voice]');
+      if (!button) return;
+      if (pending || busy()) {
+        mode(true);
+        failure(new Error('请等待当前任务完成后再切换角色。'));
+        return;
+      }
+      focusedRole = button.dataset.castVoice;
+      inSection('#cast-scope').value = 'all';
+      inSection('#cast-missing').checked = false;
+      chosen.clear();
+      if (roles.some(role => role.id === focusedRole)) chosen.add(focusedRole);
+      key = '';
+      dirtyScope = loadRequested = true;
+      mode(true);
+      tab.focus({preventScroll: true});
+      $('#roles-mode').scrollIntoView({block: 'start'});
+    });
+  }
+  document.querySelector('[data-view="roles"]')?.addEventListener('click',()=>{
+    if (tab) mode(false);
+    else { checkScope(); if (dirtyScope && !pending && !busy()) act(selectRoles); }
+  });
   return {async update(status) {
     const current = getBookId();
-    if (bookId!==current) {bookId=current;roles=[];state={};chosen.clear();references.clear();samples.clear();roleModels.clear();batchModel='';loadedScope='';observedScope='';key='';dirtyScope=true;loadRequested=true;inSection('#cast-error').hidden=true;}
+    if (bookId!==current) {bookId=current;roles=[];state={};chosen.clear();references.clear();samples.clear();roleModels.clear();batchModel='';loadedScope='';observedScope='';key='';dirtyScope=true;loadRequested=true;inSection('#cast-error').hidden=true;
+      focusedRole=''; mode(false); inSection('#cast-roles').replaceChildren();
+      inSection('#cast-scope').value='all';inSection('#cast-missing').checked=false;}
     checkScope();
-    if (loadRequested && !$('#roles-view').hidden && !reading && !pending && !busy()) await act(selectRoles);
-    if (!reading && !pending && (!$('#roles-view').hidden || state.active || status.voiceCastActive) && Date.now()-lastRead>1500) {
+    if (loadRequested && visible() && !reading && !pending && !busy()) await act(selectRoles);
+    if (!reading && !pending && (visible() || state.active || status.voiceCastActive) && Date.now()-lastRead>1500) {
       reading=true;lastRead=Date.now();
       try {const result=await api('');if(current===getBookId())state=result;}
-      catch(exc){if(!$('#roles-view').hidden)failure(exc);}
+      catch(exc){if(visible())failure(exc);}
       finally{reading=false;}
     }
     render();

@@ -217,6 +217,40 @@ class AppliedAudioTests(unittest.TestCase):
         self.assertNotEqual(before["cues"][0]["key"], after["cues"][0]["key"])
         self.assertEqual(result["cacheHits"], 0)
 
+    def test_pitch_shift_keeps_silent_tail_and_separates_old_cache(self):
+        if not engine._rubberband_available(ffmpeg()):
+            self.skipTest("FFmpeg with Rubber Band required")
+
+        def with_tail(text, output, *args):
+            # A voiced take with a real rest at the end. Smoothing used to
+            # inject a loud pulse into the last 45 ms, after the voice stopped.
+            tone(output)
+            with wave.open(str(output), "rb") as src:
+                params, pcm = src.getparams(), src.readframes(src.getnframes())
+            with wave.open(str(output), "wb") as dest:
+                dest.setparams(params)
+                dest.writeframes(pcm + bytes(14400))
+
+        self.backend.generate = with_tail
+        for phase in ("watch", "turn"):
+            with self.subTest(phase=phase):
+                state = copy.deepcopy(self.state)
+                state["lines"] = [line("说完，停了一会儿。", delivery=phase)]
+                _, qc = self.render(phase, state)
+                row = qc["cues"][0]
+                self.assertEqual(row["pitchMethod"], "rubberband-formant-preserved")
+                self.assertAlmostEqual(row["speechDuration"], 1.8 / row["tempo"], delta=0.01)
+                with wave.open(str(self.root / phase / row["audio"]), "rb") as src:
+                    src.setpos(src.getnframes() - 2400)
+                    tail = array.array("h", src.readframes(2400))
+                if sys.byteorder != "little":
+                    tail.byteswap()
+                self.assertLess(max(map(abs, tail)), 32)
+                with patch.object(engine, "RUBBERBAND_MIX_VERSION", 1):
+                    retry, old = self.render(phase + "-old", state)
+                self.assertEqual(retry["cacheHits"], 0)
+                self.assertNotEqual(row["key"], old["cues"][0]["key"])
+
     def test_actual_pitch_fallback_keeps_independent_tempo(self):
         state = copy.deepcopy(self.state)
         state["lines"] = [line("动作保持清楚。", delivery="urgent")]

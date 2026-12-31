@@ -13,6 +13,10 @@
 | `GET /api/jobs` | 通过返回的任务 ID 追踪排队、进度及错误。状态为 `done` 时，使用任务的 `url` 播放或下载 MP3 |
 | `GET /api/jobs/<id>/cues` | 取得完成章节的逐句时间，用同一份 MP3 跳到某句回听。角色独立样音地址见当前状态的 `roleSamples` |
 
+## 小说分析、情感与台本
+
+当前源码提供[情节制本 API](STORY_API.md)，包含本机规则、Chat Completions 服务、范围预览、试制、分段恢复、逐句核对、试听、采用和撤销。先用 `GET /api/story/status` 获取当前定位。编辑 `PUT /api/state` 时保留角色的 `aliases` 和逐句的 `emotion`、`intensity`、`delivery`、`direction`、`storyLocked`，避免全量保存时丢失已校对的内容。
+
 ## Windows 桌面端的模型选择
 
 桌面端的连续配音接口 `POST /desktop/batch/start` 接收 `bookId`、`chapterRange` 和 `generationModel`。起止章节使用当前作品目录中实际的章节 ID，范围包含首尾。示例中的两个 ID 需替换为目录查询结果。

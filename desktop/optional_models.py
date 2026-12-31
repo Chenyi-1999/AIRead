@@ -8,7 +8,6 @@ Every process rechecks existing assets in the background; polling only stats.
 from __future__ import annotations
 
 import copy
-import hashlib
 from http.client import HTTPException
 import json
 import os
@@ -25,7 +24,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import weakref
 import zipfile
 
-from desktop.model_manager import _Cancelled, _DirectoryLock, _regular
+from desktop.model_manager import _Cancelled, _DirectoryLock, _file_digest, _regular
 
 MODEL_IDS = ("indextts2", "indextts25", "cosyvoice3", "voxcpm1")
 RUNTIME_VERSION = "v0.9.5"
@@ -42,6 +41,8 @@ def _url(url):
                "cdn-lfs-eu-1.hf.co", "cas-bridge.xethub.hf.co", "us.aws.cdn.hf.co",
                "eu.aws.cdn.hf.co", "modelscope.cn",
                "www.modelscope.cn", "cdn-lfs-cn-1.modelscope.cn"}
+    if host == "api.github.com" and re.fullmatch(r"/repos/ggml-org/llama\.cpp/releases/assets/\d+", p.path):
+        allowed.add(host)
     if (p.scheme != "https" or p.username or p.password or p.port not in (None, 443)
             or p.fragment or host not in allowed):
         raise ValueError("可选模型地址不是允许的 HTTPS 发布源：" + host)
@@ -84,9 +85,9 @@ def _identity(info):
     return (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
 
 
-def _manifest(path=None):
+def _manifest(path=None, model_ids=MODEL_IDS):
     data = json.loads(Path(path or Path(__file__).with_name("optional_manifest.json")).read_text("utf-8"))
-    if data.get("version") != 1 or set(data.get("models", {})) != set(MODEL_IDS):
+    if data.get("version") != 1 or set(data.get("models", {})) != set(model_ids):
         raise ValueError("可选模型清单版本或模型无效")
     runtime = data["runtime"]
     _relative(runtime["directory"])
@@ -127,16 +128,25 @@ def runtime_paths(model_root, model_id):
 
 
 class OptionalModels:
+    # Reading and synthesis share the pinned installation protocol, but not
+    # manifests, registry entries, locks, cancellation or runtime directories.
+    _instances = _registry
+    _model_ids = MODEL_IDS
+    _folder = "optional"
+    _manifest_name = "optional_manifest.json"
+    _description = "ModelScope 魔搭优先，Hugging Face 备用，GitHub 原生运行库"
+    _install_message = "正在安装原生 CUDA 运行库"
+
     def __new__(cls, model_root, manifest_path=None):
         # Multiple book workspaces in one server share verification and writer.
         key = str(Path(model_root).expanduser().resolve())
         with _registry_lock:
-            existing = _registry.get(key)
+            existing = cls._instances.get(key)
             if existing is not None:
                 return existing
             instance = super().__new__(cls)
             instance._init_lock = threading.RLock()
-            _registry[key] = instance
+            cls._instances[key] = instance
             return instance
 
     def __init__(self, model_root, manifest_path=None):
@@ -148,19 +158,23 @@ class OptionalModels:
 
     def _initialize(self, model_root, manifest_path):
         self.model_root = Path(model_root).expanduser().resolve()
-        self.directory = self.model_root / "optional"
-        self.manifest = _manifest(manifest_path)
+        self.directory = self.model_root / self._folder
+        self.manifest = _manifest(manifest_path or Path(__file__).with_name(self._manifest_name), self._model_ids)
         self._mutex = threading.RLock()
         self._cancel = threading.Event()
         self._thread = None
         self._active = None
+        self._pending_checks = []
+        self._checking = None
+        self._skip_check = set()
+        self._runtime_check = None
         self._verified = {}
         self._progress_at = 0.0
         self._state = {key: {"ready": False, "phase": "missing", "message": "尚未下载",
                              "total": self._total(key), "done": 0, "error": ""}
-                       for key in MODEL_IDS}
+                       for key in self._model_ids}
         with _registry_lock:
-            _registry[str(self.model_root)] = self
+            self._instances[str(self.model_root)] = self
         if self.directory.exists():
             self._launch(None)
 
@@ -197,15 +211,18 @@ class OptionalModels:
                 runtime_ready = False
             runtime_bytes = sum(a["size"] for a in self.manifest["runtime"]["archives"]) if runtime_ready else 0
             for model, row in result.items():
+                size = self.manifest["models"][model]["file"]["size"]
                 try:
                     path = self._model_path(model)
                     model_ready = self._valid_identity(path)
                     part = _regular(path.with_name(path.name + ".part"), writable=True)
-                    size = self.manifest["models"][model]["file"]["size"]
                     model_bytes = size if model_ready else min(part.st_size, size) if part else 0
                 except (OSError, ValueError):
                     model_ready, model_bytes = False, 0
                 row["ready"] = runtime_ready and model_ready
+                # Report reusable runtime and per-model bytes separately. A
+                # different installed model must not look like a paused download.
+                row.update(runtime_ready=runtime_ready, weight_bytes=model_bytes, weight_total_bytes=size)
                 if row["ready"]:
                     row.update(phase="ready", message="已校验，可以使用", error="")
                 elif row["phase"] == "ready":
@@ -214,8 +231,24 @@ class OptionalModels:
                 row["progress"] = row["done"] / row["total"]
                 row["downloaded_bytes"], row["total_bytes"] = row["done"], row["total"]
                 row["runtime_version"] = self.manifest["runtime"]["version"]
-                row["source"] = "ModelScope 魔搭优先；Hugging Face 备用；GitHub 原生运行库"
+                row["source"] = self._description
                 row["current_file"] = row.get("current_file", "")
+                if row["phase"] != "verifying":
+                    row.pop("checked_bytes", None)
+                    row.pop("check_total_bytes", None)
+                    row.pop("disk_wait", None)
+                if row["phase"] in ("checking", "verifying") and self._active is None:
+                    row["local_check"] = True
+                    if self._runtime_check:
+                        row["runtime_check"] = self._runtime_check.copy()
+                    if model in self._pending_checks:
+                        row["check_position"] = self._pending_checks.index(model) + 1
+                if not runtime_ready and model_ready and row["phase"] == "missing":
+                    row["message"] = "权重已校验，还需安装运行库"
+                    row["needs_runtime"] = True
+                if (not row["ready"] and row["phase"] not in ("checking", "verifying", "downloading", "extracting")
+                        and (self._checking is not None or self._pending_checks or self._active is not None)):
+                    row["install_busy"] = True
             return result
 
     def _set(self, model, **values):
@@ -223,7 +256,7 @@ class OptionalModels:
             self._state[model].update(values)
 
     def start(self, model):
-        if model not in MODEL_IDS:
+        if model not in self._model_ids:
             raise ValueError("不支持的可选模型")
         return self._launch(model)
 
@@ -233,18 +266,38 @@ class OptionalModels:
                 return False
             self._cancel.clear()
             self._active = model
+            self._pending_checks = list(self._model_ids) if model is None else []
+            self._skip_check.clear()
             self._thread = threading.Thread(target=self._run, args=(model,), daemon=True, name="AIRead-optional-models")
-            for key in MODEL_IDS if model is None else (model,):
-                self._state[key].update(phase="checking", message="正在检查本地文件", error="")
+            for key in self._model_ids if model is None else (model,):
+                self._state[key].update(phase="checking", message="正在检查本地文件", error="", current_file="")
             self._thread.start()
             return True
 
-    def cancel(self, model=None):
-        if model is not None and model not in MODEL_IDS:
+    def prioritize(self, model):
+        """Change only the order of existing local checks, without starting an install."""
+        if model not in self._model_ids:
             raise ValueError("不支持的可选模型")
         with self._mutex:
-            if model is None or model == self._active or self._active is None:
+            if model not in self._pending_checks:
+                return False
+            self._pending_checks.remove(model)
+            self._pending_checks.insert(0, model)
+            return True
+
+    def cancel(self, model=None):
+        if model is not None and model not in self._model_ids:
+            raise ValueError("不支持的可选模型")
+        with self._mutex:
+            if model is None or model == self._active:
                 self._cancel.set()
+            elif self._active is None and (model == self._checking or model in self._pending_checks):
+                # A per-model cancellation must not stop a shared runtime check
+                # or interrupt another model on the same disk.
+                self._skip_check.add(model)
+                if model in self._pending_checks:
+                    self._pending_checks.remove(model)
+                    self._set(model, phase="cancelled", message="本地校验已暂停", current_file="")
 
     def close(self):
         self.cancel()
@@ -252,7 +305,7 @@ class OptionalModels:
             self._thread.join(timeout=16)
 
     def _check_cancel(self):
-        if self._cancel.is_set():
+        if self._cancel.is_set() or self._checking in self._skip_check:
             raise _Cancelled()
 
     def _hash(self, path, item):
@@ -260,15 +313,28 @@ class OptionalModels:
         info = _regular(path)
         if info is None or info.st_size != item["size"]:
             return False
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            while chunk := stream.read(1024 * 1024):
-                self._check_cancel()
-                digest.update(chunk)
+        key = self._checking or self._active
+        if key is not None:
+            self._set(key, phase="verifying", message="正在校验文件", current_file=item["name"],
+                      checked_bytes=0, check_total_bytes=item["size"])
+        start = self._runtime_check["checked_bytes"] if self._runtime_check else 0
+        def report(amount):
+            if key is not None:
+                self._set(key, checked_bytes=amount)
+            elif self._runtime_check:
+                with self._mutex:
+                    self._runtime_check["checked_bytes"] = start + amount
+        def waiting(blocked):
+            if key is not None:
+                self._set(key, disk_wait=blocked)
+            elif self._runtime_check:
+                with self._mutex:
+                    self._runtime_check["disk_wait"] = blocked
+        digest = _file_digest(path, self._check_cancel, report, waiting=waiting if self._active is None else None)
         after = _regular(path)
         if after is None or _identity(info) != _identity(after):
             raise RuntimeError("校验期间文件发生变化：" + path.name)
-        good = digest.hexdigest() == item["sha256"]
+        good = digest == item["sha256"]
         with self._mutex:
             if good:
                 self._verified[str(path)] = _identity(after)
@@ -276,24 +342,75 @@ class OptionalModels:
                 self._verified.pop(str(path), None)
         return good
 
-    def _run(self, model):
-        affected = MODEL_IDS if model is None else (model,)
+    def _check_runtime(self, local):
+        files = self._runtime_files()
+        total = sum(item["size"] for _, item in files)
+        valid = True
         try:
-            _safe(self.model_root, "optional")
+            if local:
+                with self._mutex:
+                    self._runtime_check = dict(file_count=len(files), checked_bytes=0,
+                                               check_total_bytes=total, current_file="", file_index=0)
+            for index, (path, item) in enumerate(files, 1):
+                if local:
+                    with self._mutex:
+                        self._runtime_check.update(current_file=item["name"], file_index=index)
+                if not self._hash(path, item):
+                    valid = False
+            return valid
+        finally:
+            with self._mutex:
+                self._runtime_check = None
+
+    def _check_weight(self, key, *, download):
+        self._check_cancel()
+        item = self.manifest["models"][key]["file"]
+        path = self._model_path(key)
+        self._set(key, phase="verifying", message="正在校验模型", current_file=item["name"],
+                  checked_bytes=0, check_total_bytes=item["size"])
+        if not self._hash(path, item):
+            if download:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._install(key, item, path)
+            elif _regular(path) is not None:
+                self._set(key, phase="error", message="未通过校验", error="本地文件不完整或版本不符，请重新下载",
+                          current_file="")
+                return
+        self._set(key, phase="missing", message="尚未下载", current_file="")
+
+    def _check_queue(self):
+        while True:
+            with self._mutex:
+                if not self._pending_checks:
+                    return
+                self._checking = key = self._pending_checks.pop(0)
+            try:
+                self._check_weight(key, download=False)
+            except _Cancelled:
+                if self._cancel.is_set():
+                    raise
+                self._set(key, phase="cancelled", message="本地校验已暂停", current_file="")
+            except Exception as exc:
+                # Broken files for one optional model do not prevent checking
+                # another engine with a distinct weight file.
+                self._set(key, phase="error", message=str(exc), error=str(exc))
+            finally:
+                with self._mutex:
+                    self._checking = None
+
+    def _run(self, model):
+        affected = self._model_ids if model is None else (model,)
+        try:
+            _safe(self.model_root, self._folder)
             self.directory.mkdir(parents=True, exist_ok=True)
             with _DirectoryLock(self.directory):
-                runtime_good = all([self._hash(path, item) for path, item in self._runtime_files()])
+                runtime_good = self._check_runtime(model is None)
                 if model is not None and not runtime_good:
                     self._install_runtime(model)
-                for key in affected:
-                    self._check_cancel()
-                    item = self.manifest["models"][key]["file"]
-                    path = self._model_path(key)
-                    self._set(key, phase="verifying", message="正在校验模型", current_file=item["name"])
-                    if not self._hash(path, item) and model is not None:
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        self._install(key, item, path)
-                    self._set(key, phase="missing", message="尚未下载", current_file="")
+                if model is None:
+                    self._check_queue()
+                else:
+                    self._check_weight(model, download=True)
         except _Cancelled:
             for key in affected:
                 self._set(key, phase="cancelled", message="已暂停；再次下载会续传", current_file="")
@@ -303,6 +420,9 @@ class OptionalModels:
         finally:
             with self._mutex:
                 self._active = None
+                self._pending_checks.clear()
+                self._checking = None
+                self._skip_check.clear()
 
     def _install(self, model, item, path):
         part = path.with_name(path.name + ".part")
@@ -341,6 +461,8 @@ class OptionalModels:
         end = min(offset + _CHUNK, item["size"]) - 1
         headers = {"User-Agent": "AIRead-Desktop/1", "Accept-Encoding": "identity",
                    "Range": "bytes=%d-%d" % (offset, end)}
+        if urlsplit(url).hostname == "api.github.com":
+            headers["Accept"] = "application/octet-stream"
         # Some intermediary caches reuse a previous Range response for the bare
         # release URL. Separate range cache keys; the signed redirect is intact.
         request_url = _url(url) + ("&" if "?" in url else "?") + "airead_range=%d-%d" % (offset, end)
@@ -366,7 +488,8 @@ class OptionalModels:
             with part.open("ab" if offset else "wb") as stream:
                 while True:
                     self._check_cancel()
-                    chunk = response.read(min(256 * 1024, expected - received + 1))
+                    read = getattr(response, "read1", response.read)
+                    chunk = read(min(256 * 1024, expected - received + 1))
                     if not chunk:
                         break
                     if received + len(chunk) > expected:
@@ -406,7 +529,7 @@ class OptionalModels:
             path = _safe(self.directory, ".downloads/" + asset["name"])
             if not self._hash(path, asset):
                 self._install(model, asset, path)
-        self._set(model, phase="extracting", message="正在安装原生 CUDA 运行库")
+        self._set(model, phase="extracting", message=self._install_message)
         target = _safe(self.directory, runtime["directory"])
         target.parent.mkdir(parents=True, exist_ok=True)
         stage = Path(tempfile.mkdtemp(prefix=".install-", dir=target.parent))

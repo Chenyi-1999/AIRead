@@ -15,6 +15,13 @@ import threading
 import time
 import wave
 
+try:
+    from . import acting, device_policy
+    from .child_lifetime import own_child
+except ImportError:
+    import acting, device_policy
+    from child_lifetime import own_child
+
 
 MODELS = ("indextts2", "indextts25", "cosyvoice3", "voxcpm1")
 RUNTIME_VERSION = "v0.9.5"
@@ -50,11 +57,24 @@ def emotion_vector(direction, phase):
     return ",".join("%.4f" % value for value in weights)
 
 
+def observed_device(detail, backend):
+    """Use model placement, never the mere presence of a CUDA log message."""
+    if backend == "cpu":
+        return "CPU"
+    if re.search(r"\b(?:weights\.)?buffer_name\s+CUDA0?\b|\bCUDA0\s+(?:model\s+)?buffer (?:size|memory)\b",
+                 detail, re.I):
+        return "CUDA0"
+    if re.search(r"\b(?:weights\.)?buffer_name\s+CPU\b|\bCPU\s+(?:model\s+)?buffer size\b", detail, re.I):
+        return "CPU"
+    return None
+
+
 class NativeCloneTTS:
     def __init__(self, model_root, device="auto"):
         self.model_root = Path(model_root).resolve()
         self.device = device
         self.last_device = None
+        self.placement = device_policy.AutoPlacement()
 
     def paths(self, model):
         if model not in MODELS:
@@ -96,7 +116,9 @@ class NativeCloneTTS:
         parent.mkdir(parents=True, exist_ok=True)
         family = model if model in ("cosyvoice3", "voxcpm1") else "index_tts2"
         phase = (performance or {}).get("phase", "plain")
-        instruction = "；".join(filter(None, (direction.strip(), PHASE_INSTRUCTION.get(phase, PHASE_INSTRUCTION["plain"]))))
+        feeling = acting.instruction(performance)
+        scene = PHASE_INSTRUCTION.get(phase, PHASE_INSTRUCTION["plain"])
+        instruction = "；".join(filter(None, (feeling, direction.strip(), scene if not feeling or phase != "plain" else "")))
         # The pinned CLI reads request-sequence JSON as UTF-8. This avoids the
         # Windows argv code page for Chinese script, directions and transcripts.
         request = {"id": "cue", "text": text, "voice_ref": str(reference),
@@ -117,13 +139,19 @@ class NativeCloneTTS:
             # Index's documented clone interface consumes the WAV only; its
             # exact transcript remains in the engine's frozen reference/cache
             # identity, never sent as an unsupported request option.
-            request["options"].update(emotion_vector=emotion_vector(direction, phase),
-                                      emotion_alpha=0.6, use_emotion_text=False,
+            vector, alpha = acting.vector(performance) or (emotion_vector(direction, phase), .6)
+            request["options"].update(emotion_vector=vector,
+                                      emotion_alpha=alpha, use_emotion_text=False,
                                       use_random_emotion=False, num_beams=1, text_chunk_tokens=120)
-        # Explicit CUDA never falls back to CPU. 'best' is the upstream auto
-        # policy; a load/inference error is surfaced without retrying another model.
-        backend = "best" if self.device == "auto" else self.device
-        with SYNTHESIS_LOCK, tempfile.TemporaryDirectory(prefix="native-clone-", dir=parent) as name:
+            if model == "indextts25":
+                request["options"]["language"] = "zh" if re.search(r"[\u3400-\u9fff]", text) else "auto"
+        with SYNTHESIS_LOCK:
+            return self.placement.run(model, self.device, lambda selection: self._attempt(
+                model, task, family, request, exe, weights, parent, output, selection))
+
+    def _attempt(self, model, task, family, request, exe, weights, parent, output, selection):
+        backend = "best" if selection == "auto" else selection
+        with tempfile.TemporaryDirectory(prefix="native-clone-", dir=parent) as name:
             folder = Path(name)
             sequence = folder / "request.json"
             sequence.write_text(json.dumps([request], ensure_ascii=False), encoding="utf-8")
@@ -142,10 +170,9 @@ class NativeCloneTTS:
             detail = (folder / "native.log").read_text(encoding="utf-8", errors="replace")
             # Device status is evidence from inference allocations, not merely
             # the requested selector or the presence of an installed GPU.
-            if re.search(r"CUDA0[^\n]*(?:buffer|memory)|(?:backend|using)[^\n]*CUDA", detail, re.I):
-                self.last_device = "CUDA0"
-            elif backend == "cpu":
-                self.last_device = "CPU"
+            self.last_device = observed_device(detail, backend)
+            if backend == "cuda" and self.last_device == "CPU":
+                raise RuntimeError("已要求 CUDA，但运行时只报告 CPU 权重。请检查 NVIDIA 驱动或手动改用 CPU。")
             raw = folder / "cue.wav"
             self._validate_wave(raw)
             # Index is 22.05 kHz and Cosy is 24 kHz. The engine consumes only
@@ -199,17 +226,16 @@ class NativeCloneTTS:
             except OSError as exc:
                 raise RuntimeError("原生运行时无法启动，请检查完整运行库、NVIDIA 驱动和 CUDA 12.4：" + str(exc)) from exc
             deadline = time.monotonic() + timeout
-            try:
+            with own_child(process):
                 while process.poll() is None:
                     if time.monotonic() >= deadline:
                         raise RuntimeError("原生语音合成超时，请缩短文本后重试")
                     time.sleep(.1)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=10)
             if process.returncode:
                 log.seek(max(0, log.seek(0, 2) - 4000))
                 detail = log.read().decode("utf-8", errors="replace")
-                raise RuntimeError("原生语音合成失败（%s）。请检查所选计算设备及运行库；内存或显存不足时关闭其他程序或缩短台词。%s" %
-                                   (process.returncode, detail))
+                message = ("原生语音合成失败（%s）。请检查所选计算设备及运行库；内存或显存不足时关闭其他程序或缩短台词。%s" %
+                           (process.returncode, detail))
+                if "--request-sequence" in command:
+                    raise device_policy.inference_failure(message, detail)
+                raise RuntimeError(message)

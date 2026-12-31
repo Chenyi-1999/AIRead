@@ -16,6 +16,7 @@ from studio import book_import
 from studio.books.prepare_laoshiren import build as build_laoshiren
 from studio.books.prepare_laoshiren_ch208 import build as build_chapter_208
 from studio.server import APIError, Studio, replace_state_file
+from desktop.audio_export import publish_chapter
 from desktop.script_pack import ScriptPack
 from desktop.storage import Storage
 
@@ -61,13 +62,52 @@ class Workspace:
         data = self.directory(key)
         os.environ.update(AIREAD_DATA=str(data), AIREAD_ROOT=str(self.resources),
                           AIREAD_DEVICE=self.config["device"])
-        return Studio(data, self.resources, desktop_mode=True)
+        studio = Studio(data, self.resources, desktop_mode=True)
+        studio.chapter_exporter = self._export_chapter
+        return studio
+
+    def _export_chapter(self, job, source):
+        return publish_chapter(self.storage.output_directory(), job, source)[0]
+
+    def export_finished(self):
+        """Copy the latest published version of each chapter in the active book."""
+        self.require_idle()
+        studio = self.studio
+        with studio.lock:
+            if studio.book and studio.store.get("library", {}).get("activeChapterId"):
+                chapters = list(studio._chapter_jobs()[1].values())
+            else:
+                url = (studio.store.get("preview") or {}).get("url")
+                chapters = [j for j in studio.store["jobs"] if j["kind"] == "chapter"
+                            and j["status"] == "done" and url and j.get("url") == url]
+        if not chapters:
+            raise APIError(409, "当前作品还没有已生成的整章音频。")
+        root = self.storage.output_directory()
+        created = 0
+        repaired = []
+        for job in chapters:
+            if not re.fullmatch(r"[a-f0-9]{32}", job["id"]):
+                raise APIError(409, "成品记录不可用，请检查生成记录。")
+            source = studio.data_dir / "jobs" / job["id"] / "audio.mp3"
+            path, added = publish_chapter(root, job, source)
+            if job.get("outputError") or job.get("outputName") != path.name:
+                repaired.append((job, path.name))
+            created += int(added)
+        if repaired:
+            with studio.lock:
+                for job, name in repaired:
+                    job["outputName"] = name
+                    job.pop("outputError", None)
+                studio._save()
+        return {"saved": created, "unchanged": len(chapters) - created}
 
     def busy(self):
         with self.studio.lock:
             return any(job["status"] in ("queued", "running") for job in self.studio.store["jobs"])
 
     def require_idle(self):
+        if self.studio.story.active:
+            raise APIError(409, "本书正在分析，请先到「情节制本」暂停。已完成的分段会保留。")
         if self.busy():
             raise APIError(409, "请等当前配音任务完成后再操作。")
 
@@ -80,7 +120,7 @@ class Workspace:
         self.config = config
         os.environ["AIREAD_DEVICE"] = device
 
-    def activate(self, key, title=None, initial_chapter=None):
+    def activate(self, key, title=None, initial_chapter=None, *, example=False):
         self.require_idle()
         if title is None and key not in self.config["books"]:
             raise APIError(404, "没有找到这部作品")
@@ -100,6 +140,8 @@ class Workspace:
             details = dict(self.config.get("bookDetails", {}))
             if title and key not in details:
                 details[key] = {"importedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+                if example:
+                    details[key]["example"] = True
             config["bookDetails"] = details
             write_json(self.index, config)
         except Exception:
@@ -115,7 +157,17 @@ class Workspace:
         with self.lock:
             return self._import_book(raw, filename)
 
-    def _import_book(self, raw, filename):
+    def open_example(self):
+        """Only the explicit example action may create a marked, editable project."""
+        with self.lock:
+            self.require_idle()
+            for key, detail in self.config.get("bookDetails", {}).items():
+                if key in self.config["books"] and detail.get("example") is True:
+                    return self.activate(key)
+            text = (self.resources / "desktop/examples/tide.txt").read_bytes()
+            return self._import_book(text, "两下短笛.txt", example=True)
+
+    def _import_book(self, raw, filename, *, example=False):
         self.require_idle()
         key = uuid.uuid4().hex
         pack = ScriptPack(raw) if filename.lower().endswith(".airead") else None
@@ -139,7 +191,8 @@ class Workspace:
                 pack.install(dest, key, write_json)
             else:
                 write_json(dest / "library-book.json", manifest)
-            self.activate(key, manifest["title"], manifest["chapters"][0]["id"] if pack else None)
+            self.activate(key, manifest["title"], manifest["chapters"][0]["id"] if pack else None,
+                          example=example)
         except BaseException:
             # Only this transaction's never-registered directory is disposable.
             # Existing books, even from an identical package, are never modified.

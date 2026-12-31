@@ -109,6 +109,16 @@ class NativeCloneTests(unittest.TestCase):
         sad = list(map(float, emotion_vector("悲伤哽咽", "plain").split(",")))
         self.assertGreater(sad[2], sad[1])
 
+    def test_cpu_cuda_sampling_warning_is_not_evidence_of_cuda_inference(self):
+        from studio.native_clone import observed_device
+        detail = ("load_backend: loaded CUDA backend\n"
+                  "[TIMING] index_tts2.gpt.weights.buffer_name CPU\n"
+                  "[warning] using default Torch RNG: backend is not CUDA")
+        self.assertEqual(observed_device(detail, "cpu"), "CPU")
+        self.assertEqual(observed_device(detail, "best"), "CPU")
+        self.assertIsNone(observed_device("load_backend: loaded CUDA backend", "best"))
+        self.assertEqual(observed_device(detail + "\n[TIMING] gpt.weights.buffer_name CUDA0", "cuda"), "CUDA0")
+
     def test_native_failure_preserves_existing_output_and_never_retries(self):
         anchor = self.anchor()
         native = NativeCloneTTS(self.root, device="cuda")
@@ -122,6 +132,41 @@ class NativeCloneTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"previous-output")
         self.assertEqual(list(self.data.glob(".native-*.wav")), [])
 
+    def test_auto_retry_keeps_the_index_request_and_observes_cpu(self):
+        native = NativeCloneTTS(self.root)
+        anchor = self.anchor()
+        target = self.data / "render.wav"
+        target.write_bytes(b"old")
+        original = native._run
+        attempts = []
+
+        def run(command, cwd, log, timeout=1800):
+            self.assertEqual(target.read_bytes(), b"old")
+            if "--request-sequence" not in command:
+                FakeTTS().synthesize("test", Path(command[-1]))
+                return
+            request = Path(command[command.index("--request-sequence") + 1])
+            attempts.append((command[command.index("--backend") + 1], request, request.read_bytes()))
+            if len(attempts) == 1:
+                (request.parent / "cue.wav").write_bytes(b"truncated")
+                original([sys.executable, "-c", "print('cudaMalloc failed: out of memory');raise SystemExit(1)",
+                          "--request-sequence"], cwd, log)
+            self.assertFalse(attempts[0][1].exists())
+            Path(log).write_text("weights.buffer_name CPU", encoding="utf-8")
+            FakeTTS().synthesize("test", request.parent / "cue.wav")
+
+        with patch("studio.native_clone.device_policy.runtime_device", return_value="auto"), \
+                patch.object(native, "paths", return_value=(self.root / "cli.exe", self.root / "index.gguf")), \
+                patch.object(engine, "ffmpeg_binary", return_value="ffmpeg"), patch.object(native, "_run", side_effect=run):
+            result = native.synthesize("别回头。", target, role=self.role, model="indextts25",
+                                       reference=anchor[0], reference_text=anchor[1])
+        self.assertEqual([it[0] for it in attempts], ["best", "cpu"])
+        self.assertEqual(attempts[0][2], attempts[1][2])
+        self.assertEqual(native.last_device, "CPU")
+        self.assertEqual(native.device, "auto")
+        self.assertEqual(result.read_bytes()[:4], b"RIFF")
+        self.assertFalse(list(self.data.glob("native-clone-*")))
+
     def test_native_missing_anchor_never_designs_a_voice(self):
         state = dict(self.state, model="indextts2")
         with patch.object(engine, "ffmpeg_binary", return_value="unused-ffmpeg"), patch.object(engine, "_rubberband_available", return_value=False):
@@ -134,7 +179,9 @@ class NativeCloneTests(unittest.TestCase):
         native = NativeCloneTTS(self.root)
         process = MagicMock()
         process.poll.return_value = None
-        with patch("studio.native_clone.subprocess.Popen", return_value=process), patch("studio.native_clone.time.monotonic", side_effect=[0, 1801]):
+        with patch("studio.native_clone.subprocess.Popen", return_value=process), \
+                patch("studio.child_lifetime.guard_child", return_value=lambda: None), \
+                patch("studio.native_clone.time.monotonic", side_effect=[0, 1801]):
             with self.assertRaisesRegex(RuntimeError, "超时"):
                 native._run(["fake.exe"], self.root, self.root / "timeout.log")
         process.kill.assert_called_once()

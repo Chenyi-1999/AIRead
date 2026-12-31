@@ -19,16 +19,33 @@ import queue
 import re
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlsplit
+from http.server import BaseHTTPRequestHandler
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 import uuid
 
 try:
-    from . import engine
-    from .library import Book, DESKTOP_MANIFEST_LIMIT, MANIFEST_LIMIT, SAFE_ID, fingerprint, segment
+    from . import acting, engine, story_arc_ai, story_arcs, story_audition, story_brief, story_outline, story_step
+    from .local_http import LocalHTTPServer
+    from .audio_names import audio_names
+    from .library import Book, DESKTOP_MANIFEST_LIMIT, MANIFEST_LIMIT, SAFE_ID, chapter_lines, chapter_number, fingerprint
+    from .story_jobs import StoryJobs
+    from .story_provider import Profiles, StoryError
+    from .story_review import StoryReview
 except ImportError:
+    import acting
     import engine
-    from library import Book, DESKTOP_MANIFEST_LIMIT, MANIFEST_LIMIT, SAFE_ID, fingerprint, segment
+    import story_audition
+    import story_arcs
+    import story_arc_ai
+    import story_step
+    import story_outline
+    import story_brief
+    from audio_names import audio_names
+    from library import Book, DESKTOP_MANIFEST_LIMIT, MANIFEST_LIMIT, SAFE_ID, chapter_lines, chapter_number, fingerprint
+    from local_http import LocalHTTPServer
+    from story_jobs import StoryJobs
+    from story_provider import Profiles, StoryError
+    from story_review import StoryReview
 
 
 HERE = Path(__file__).resolve().parent
@@ -141,35 +158,6 @@ def text(value, field, limit, empty=True):
     return value
 
 
-CHAPTER_DIGITS = str.maketrans("零〇一二两三四五六七八九", "001223456789")
-CHAPTER_UNITS = {"十": 10, "百": 100, "千": 1000}
-
-
-def chapter_number(chapter_id, title):
-    """Imported ch-N identifiers are positions, which can include front matter."""
-    match = re.search(r"第\s*([\d零〇一二两三四五六七八九十百千万]{1,12})\s*[章回节]", title)
-    if not match:
-        match = re.search(r"\bchapter\s+(\d+)\b", title, re.I)
-    if not match:
-        suffix = re.search(r"[-_](\d+)$", chapter_id)
-        return int(suffix[1]) if suffix and not re.fullmatch(r"ch-\d+", chapter_id) else None
-    value = match[1].translate(CHAPTER_DIGITS)
-    if value.isdecimal():
-        return int(value)
-    total = section = 0
-    digits = ""
-    for char in value:
-        if char.isdecimal():
-            digits += char
-        elif char == "万":
-            total += (section + int(digits or "0") or 1) * 10000
-            section, digits = 0, ""
-        else:
-            section += int(digits or "1") * CHAPTER_UNITS[char]
-            digits = ""
-    return total + section + int(digits or "0")
-
-
 def number(value, field, low, high, integer=False):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise APIError(400, "Invalid " + field)
@@ -225,6 +213,12 @@ def validate_state(value, *, desktop_mode=False):
             # This is inert data. The UI must apply color through a style property.
             "color": text(role.get("color", "#c59b62"), "color", 100),
         })
+        if "aliases" in role:
+            aliases = role["aliases"]
+            if not isinstance(aliases, list) or len(aliases) > 64:
+                raise APIError(400, "每个角色最多设置 64 个别名。")
+            result["roles"][-1]["aliases"] = list(dict.fromkeys(
+                text(alias, "alias", 80, False).strip() for alias in aliases))
     for line in lines:
         if not isinstance(line, dict):
             raise APIError(400, "Invalid line")
@@ -244,6 +238,14 @@ def validate_state(value, *, desktop_mode=False):
         }
         if "delivery" in line:
             clean_line["delivery"] = delivery
+        try:
+            clean_line.update(acting.fields(line))
+        except ValueError as error:
+            raise APIError(400, str(error)) from error
+        if type(line.get("storyLocked", False)) is not bool:
+            raise APIError(400, "台本锁定标记必须是布尔值")
+        if line.get("storyLocked"):
+            clean_line["storyLocked"] = True
         result["lines"].append(clean_line)
     return result
 
@@ -255,10 +257,13 @@ class Studio:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.store_path = self.data_dir / "studio.json"
         self.lock = threading.RLock()
+        self._render_settled = threading.Condition(self.lock)
         self.queue = queue.Queue()
         self.closed = False
+        self.story = StoryJobs(self)
         self.desktop_mode = (os.environ.get("AIREAD_DESKTOP") == "1"
                              if desktop_mode is None else bool(desktop_mode))
+        self.story_review = StoryReview(self.story, validate_state, DESKTOP_MAX_ROLES if self.desktop_mode else 64)
         self.desktop_renderer = None
         if self.desktop_mode:
             try:
@@ -267,6 +272,7 @@ class Studio:
                 from desktop_render import DesktopRenderer
             self.desktop_renderer = DesktopRenderer(self.model_root, self.data_dir)
         self.renderer = renderer or self.desktop_renderer
+        self.chapter_exporter = None
         self.worker = None
         if self.store_path.exists():
             with self.store_path.open(encoding="utf-8") as handle:
@@ -353,9 +359,15 @@ class Studio:
         models.append({"id": "qwen3", "label": "Qwen3 全角色 · CPU", "available": qwen_ready})
         return models
 
+    @staticmethod
+    def _public_job(job):
+        row = copy.deepcopy({key: value for key, value in job.items() if key != "snapshot"})
+        if job.get("url") and job.get("kind") in ("chapter", "line"):
+            row["downloadName"] = audio_names(job)[1]
+        return row
+
     def _public_jobs(self):
-        return [copy.deepcopy({key: value for key, value in job.items() if key != "snapshot"})
-                for job in reversed(self.store["jobs"])]
+        return [self._public_job(job) for job in reversed(self.store["jobs"])]
 
     def voice_sample(self, role):
         if not SAFE_ID.fullmatch(role["id"]):
@@ -500,7 +512,7 @@ class Studio:
                 approval = binding.get("generationApprovalToken")
                 if (sha == binding["referenceSha256"] and binding.get("referenceText", transcript) == transcript
                         and (approval is None or approval in self.store["voiceApprovals"])):
-                    row.update(status="confirmed", sampleToken=binding["versionId"])
+                    row.update(status="confirmed", sampleToken=binding["versionId"], boundModel=binding.get("model"))
                     if binding.get("jobId"):
                         row["sampleUrl"] = "/audio/" + binding["jobId"] + ".mp3"
                 rows.append(row)
@@ -515,8 +527,12 @@ class Studio:
                            status="confirmed" if token in self.store["voiceApprovals"] else "ready")
             rows.append(row)
         library = self.store.get("library")
+        script_model = None
+        if self.desktop_mode and self.book and chapter_id in self.book.chapters:
+            script_model = self.book.chapters[chapter_id].get("model") or self.book.model
         return {"libraryId": library["id"] if library and chapter_id else None,
                 "chapterId": chapter_id, "model": state["model"], "roles": rows,
+                "scriptModel": script_model,
                 "pendingCount": sum(row["status"] != "confirmed" for row in rows)}
 
     def _review_target(self, chapter_id=None):
@@ -795,10 +811,8 @@ class Studio:
                 state["model"] = self.book.chapters[chapter_id].get("model", state["model"])
             return state, saved.get("unassignedQuotes", 0)
         chapter = self.book.chapters[chapter_id]
-        if "lines" in chapter:
-            lines, unassigned = copy.deepcopy(chapter["lines"]), 0
-        else:
-            lines, unassigned = segment(chapter["text"], library["roles"], chapter_id)
+        lines, unassigned = chapter_lines(chapter_id, chapter, library["roles"],
+                                          library.get("storySplitExceptions", {}))
         state = {"rev": self.store["state"]["rev"], "title": self.book.title,
                  "chapter": chapter["name"], "model": chapter.get("model", self.store["state"]["model"]) if self.desktop_mode else self.book.model or self.store["state"]["model"],
                  "roles": copy.deepcopy(library["roles"]), "lines": lines}
@@ -899,6 +913,8 @@ class Studio:
             library = self.store["library"]
             if chapter_id == library["activeChapterId"]:
                 return self.state()
+            if self.story.active and library["activeChapterId"] is None:
+                raise APIError(409, "请先暂停自由剧本的分析，再打开书中章节。")
             # Keep job objects stable: the renderer holds references while this
             # transaction runs under the lock, and resumes after rollback.
             previous = {"state": self.store["state"], "preview": self.store.get("preview"),
@@ -909,14 +925,11 @@ class Studio:
                     library["previousPreview"] = copy.deepcopy(self.store.get("preview"))
                 self._retain_active()
                 if chapter_id not in library["chapters"]:
-                    chapter = self.book.chapters[chapter_id]
-                    if "lines" in chapter:
-                        lines, unassigned = copy.deepcopy(chapter["lines"]), 0
-                    else:
-                        lines, unassigned = segment(chapter["text"], library["roles"], chapter_id)
-                    clean = validate_state({"rev": revision, "title": self.book.title,
-                        "chapter": chapter["name"], "model": self.store["state"]["model"] if self.desktop_mode else self.book.model or self.store["state"]["model"],
-                        "roles": library["roles"], "lines": lines}, desktop_mode=self.desktop_mode)
+                    proposed, unassigned = self._read_chapter(chapter_id)
+                    if self.desktop_mode:
+                        proposed["model"] = self.store["state"]["model"]
+                    clean = validate_state(proposed, desktop_mode=self.desktop_mode)
+                    library.get("storySplitExceptions", {}).pop(chapter_id, None)
                     library["chapters"][chapter_id] = {"state": {key: value for key, value in clean.items()
                         if key not in ("roles", "rev")}, "preview": None, "unassignedQuotes": unassigned}
                 library["activeChapterId"] = chapter_id
@@ -939,6 +952,9 @@ class Studio:
                 clean["draftSourceId"] = self.store["state"]["draftSourceId"]
             library = self.store.get("library")
             active = library.get("activeChapterId") if library else None
+            if (self.story.active and not active and
+                    self._voice_scope(clean, None) != self._voice_scope(self.store["state"], None)):
+                raise APIError(409, "请先暂停当前剧本的分析，再切换书稿。")
             if "chapterId" in payload and payload["chapterId"] != active:
                 raise APIError(409, "章节已切换，请刷新后重试")
             if active:
@@ -967,6 +983,14 @@ class Studio:
     def jobs(self):
         with self.lock:
             return {"jobs": self._public_jobs()}
+
+    def job_status(self, job_id):
+        """A single progress card should not poll the entire production history."""
+        with self.lock:
+            job = next((item for item in reversed(self.store["jobs"]) if item["id"] == job_id), None)
+            if job is None:
+                raise APIError(404, "本书中没有这条生成记录。")
+            return self._public_job(job)
 
     def cues(self, job_id):
         """Return playback offsets only for a published, immutable render."""
@@ -1009,16 +1033,24 @@ class Studio:
         except (ValueError, KeyError, TypeError, APIError) as error:
             raise APIError(422, "Cue mapping is invalid") from error
 
-    def create_job(self, payload, *, target_chapter_id=None, cast_reference_id=None, recast_from=None):
+    def create_job(self, payload, *, target_chapter_id=None, cast_reference_id=None, recast_from=None,
+                   story_sample=None):
         """Queue one immutable snapshot; desktop batches may target another chapter.
 
-        target_chapter_id is an internal keyword, never read from HTTP payloads.
+        target_chapter_id and story_sample are internal, never read from HTTP payloads.
         It does not select or change the editor's current chapter or revision.
         """
         if not isinstance(payload, dict) or payload.get("kind") not in ("line", "chapter"):
             raise APIError(400, "Invalid job kind")
         revision = number(payload.get("rev"), "revision", 0, 2 ** 53 - 1, True)
         comparison = "modelOverride" in payload
+        audition = payload.get("voiceAudition")
+        if "voiceAudition" in payload and (not comparison or not isinstance(audition, dict)
+                or target_chapter_id is not None or cast_reference_id is not None):
+            raise APIError(400, "请从声线确认窗口选择一个本机模型试听。")
+        if story_sample and (comparison or recast_from is not None or not self.desktop_mode
+                             or payload["kind"] != "line"):
+            raise APIError(400, "候选台本仅可在桌面版逐句试听。")
         override = payload.get("modelOverride")
         generation_model = payload.get("generationModel", "script")
         if "generationModel" in payload:
@@ -1036,7 +1068,7 @@ class Studio:
                 raise APIError(409, "内容已更新，请保存后重试")
             unassigned = 0
             if target_chapter_id is not None:
-                if not self.desktop_mode or (payload["kind"] != "chapter" and not comparison):
+                if not self.desktop_mode or (payload["kind"] != "chapter" and not comparison and not story_sample):
                     raise APIError(400, "Target chapters are only supported by desktop chapter batches")
                 state, unassigned = self._read_chapter(target_chapter_id)
                 state = validate_state(state, desktop_mode=self.desktop_mode)
@@ -1051,6 +1083,15 @@ class Studio:
             source_state = state
             lines = state["lines"]
             line_id = payload.get("lineId")
+            if story_sample:
+                trial = story_sample["line"]
+                original = next((line for line in lines if line["id"] == line_id), None)
+                if (not original or original.get("storyLocked") or trial["id"] != line_id
+                        or trial["text"] != original["text"]):
+                    raise APIError(409, "本句已变化，请重新核对。")
+                lines = [trial if line is original else line for line in lines]
+                state = validate_state(dict(state, lines=lines), desktop_mode=True)
+                lines = state["lines"]
             if payload["kind"] == "line":
                 lines = [line for line in lines if line["id"] == line_id]
                 if not lines:
@@ -1065,6 +1106,26 @@ class Studio:
             library = self.store.get("library")
             chapter_id = target_chapter_id or (library.get("activeChapterId") if library else None)
             voice_scope = self._voice_scope(state, chapter_id)
+            if audition is not None:
+                # Only the active script line may be previewed, with the exact
+                # reference shown in the dialog. This does not approve a voice.
+                role_id = lines[0]["role"]
+                review = self._voice_review(self.store["state"], chapter_id, lines)
+                row = next((r for r in review["roles"] if r["roleId"] == role_id), None)
+                if (not row or not row["sampleToken"] or row["sampleToken"] != audition.get("sampleToken")
+                        or role_id != audition.get("roleId") or chapter_id != audition.get("chapterId")
+                        or review["libraryId"] != audition.get("libraryId")):
+                    raise APIError(409, "试听的台词或声线已变化，请重新选择。")
+                cast_reference_id = self._cast_for(lines).get(role_id, {}).get("referenceId")
+                audition = {"roleId": role_id, "sampleToken": row["sampleToken"], "rev": revision}
+                for existing in reversed(self.store["jobs"]):
+                    if (existing.get("voiceAudition") == audition and existing.get("lineId") == line_id
+                            and existing.get("model") == override and existing.get("chapterId") == chapter_id
+                            and existing.get("libraryId") == review["libraryId"]
+                            and (existing["status"] in ("queued", "running") or
+                                 (existing["status"] == "done" and JOB_ID.fullmatch(existing["id"])
+                                  and (self.data_dir / "jobs" / existing["id"] / "audio.mp3").is_file()))):
+                        return {"id": existing["id"]}
             if comparison and cast_reference_id is not None:
                 from desktop.cast_reference import get_reference
                 role_id = lines[0]["role"]
@@ -1122,12 +1183,19 @@ class Studio:
                 job["sourceContentHash"] = fingerprint(source_cast)
             if comparison:
                 job["comparison"] = True
+                if audition is not None:
+                    job["voiceAudition"] = audition
+                    job["label"] = "等待声线试读"
                 job["snapshot"]["comparisonReferences"] = references
+            if story_sample:
+                job["storySample"] = story_sample["detail"]
+                job["snapshot"].update(auditionKey=story_sample["key"],
+                                       auditionReference=story_sample["reference"])
             prepared = False
             if library and chapter_id:
                 job.update(libraryId=library["id"], chapterId=chapter_id,
                            chapter=state["chapter"], contentHash=fingerprint(state))
-                if not comparison and target_chapter_id is not None and chapter_id not in library["chapters"]:
+                if not comparison and not story_sample and target_chapter_id is not None and chapter_id not in library["chapters"]:
                     # Only materialize the single chapter being queued. The
                     # existing completion path can publish it without selection.
                     library["chapters"][chapter_id] = {"state": {key: copy.deepcopy(value)
@@ -1177,6 +1245,7 @@ class Studio:
             if self.closed:
                 return
             self.closed = True
+            self.story.close()
             worker = self.worker
             if worker is not None:
                 self.queue.put(None)
@@ -1184,6 +1253,12 @@ class Studio:
             worker.join(timeout=5)
             if worker.is_alive():
                 raise RuntimeError("工作区后台线程未能退出")
+
+    def wait_for_render(self, job, timeout=2.0):
+        """Wait without the workspace lock. Checking under the same lock avoids missed finishes."""
+        with self._render_settled:
+            return self._render_settled.wait_for(
+                lambda: job["status"] not in ("queued", "running"), timeout=timeout)
 
     def _work(self):
         while True:
@@ -1198,15 +1273,47 @@ class Studio:
                 with self.lock:
                     job = next(job for job in self.store["jobs"] if job["id"] == job_id)
                     job.update(status="failed", label="生成失败", error="任务记录写入失败，请检查存储空间")
+                    self._render_settled.notify_all()
             finally:
+                # An idle book may be closed while the caller still holds the
+                # Studio lock. Never reacquire it after settling a job or on None.
                 self.queue.task_done()
+
+    def _commit_render(self, job):
+        """Publish and wake waiters atomically under the Studio lock."""
+        try:
+            self._save()
+        except Exception:
+            # The outer handler will record failure. A polling client must
+            # never see a completed job in between these two attempts.
+            job["status"] = "running"
+            raise
+        if job["status"] == "done" and job["kind"] == "chapter" and self.chapter_exporter:
+            # Never export an uncommitted render. A copy failure must not mark
+            # the already durable internal chapter as failed or trigger new TTS.
+            try:
+                source = self.data_dir / "jobs" / job["id"] / "audio.mp3"
+                job["outputName"] = self.chapter_exporter(job, source).name
+            except (OSError, ValueError, RuntimeError) as exc:
+                job["outputError"] = "成品另存失败，可在存储设置中重新导出。" + str(exc)[:240]
+            try:
+                self._save()
+            except OSError:
+                # The playback record was committed above. Retain the export
+                # result in memory even if the disk filled during the copy.
+                pass
+        self._render_settled.notify_all()
 
     def _render(self, job_id):
         with self.lock:
             job = next(job for job in self.store["jobs"] if job["id"] == job_id)
             job.update(status="running", label="准备模型")
             snapshot = copy.deepcopy(job["snapshot"])
-            self._save()
+            # A desktop job was just committed as queued. Both queued and
+            # running recover as interrupted on restart. Persist the next
+            # distinct state (failure or publication), not this transient label.
+            if not self.desktop_mode:
+                self._save()
         job_dir = self.data_dir / "jobs" / job_id
         try:
             job_dir.mkdir(parents=True, exist_ok=True)
@@ -1217,10 +1324,11 @@ class Studio:
                     job.update(progress=min(current, total), total=total,
                                label=text(str(label), "label", 300))
                     # A desktop book can have hundreds of completed chapter snapshots.
-                    # Progress is read live; start, failure and publication remain durable.
+                    # Progress is read live; enqueue, failure and publication remain durable.
                     if not self.desktop_mode:
                         self._save()
             render = self.renderer or engine.render
+            self.story.wait_for_reader(lambda: progress(0, job["total"], "等待本机情节模型保存当前分段"))
             def waiting_for_recording():
                 with self.lock:
                     job.update(label="等待章节录制释放CPU")
@@ -1243,7 +1351,7 @@ class Studio:
                             raise RuntimeError("人物声线试听未保存成功，请重试")
                     with self.lock:
                         job.update(status="done", label="声线已就绪，请试听并确认", progress=job["total"])
-                        self._save()
+                        self._commit_render(job)
                     return
                 lines = snapshot["lines"]
                 if job["kind"] == "line":
@@ -1252,6 +1360,11 @@ class Studio:
                     if job.get("comparison"):
                         if not snapshot.get("roleBindings") and self._comparison_references(snapshot, lines) != snapshot.get("comparisonReferences"):
                             raise RuntimeError("对照参考声线已改变，请重新发起对照")
+                    elif job.get("storySample"):
+                        checked = self._voice_review(snapshot, job.get("chapterId"), lines, job.get("voiceScope"))
+                        if (checked["pendingCount"] or len(checked["roles"]) != 1
+                                or checked["roles"][0]["sampleToken"] != snapshot["auditionReference"]):
+                            raise RuntimeError("试听声线已变化，请重新选择。")
                     else:
                         self._require_confirmed_voices(snapshot, job.get("chapterId"), lines,
                                                        job.get("voiceScope"))
@@ -1281,6 +1394,8 @@ class Studio:
                     peaks = None
             else:
                 peaks = None
+            if job["kind"] == "chapter" and self.chapter_exporter:
+                progress(job["total"], job["total"], "正在保存成品")
             with self.lock:
                 previous_preview = self.store.get("preview")
                 chapter_record = None
@@ -1312,7 +1427,7 @@ class Studio:
                 elif not job.get("chapterId") and job["kind"] == "chapter" and not (library and library.get("activeChapterId")) and self.store["state"]["rev"] == snapshot["rev"]:
                     self.store["preview"] = preview
                 try:
-                    self._save()
+                    self._commit_render(job)
                 except Exception:
                     self.store["preview"] = previous_preview
                     if chapter_record:
@@ -1321,17 +1436,18 @@ class Studio:
         except Exception as error:
             with self.lock:
                 job.update(status="failed", label="生成失败", error=str(error)[:1000])
-                self._save()
+                self._commit_render(job)
 
 
-class Server(ThreadingHTTPServer):
+class Server(LocalHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, studio, web_root=None, handler_class=None):
+    def __init__(self, address, studio, web_root=None, handler_class=None, *, profiles=None):
         if address[0] != "127.0.0.1":
             raise ValueError("Studio must bind to 127.0.0.1")
         self.studio = studio
+        self.profiles = profiles if profiles is not None else Profiles()
         self.web_root = Path(web_root or HERE / "web").resolve()
         super().__init__(address, handler_class or Handler)
 
@@ -1343,6 +1459,32 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(30)
+
+    def handle_one_request(self):
+        self._body_started = False
+        super().handle_one_request()
+        # An early rejection (e.g. a stale book header) can precede the TCP
+        # packet carrying the JSON body. Closing with unread data on Windows
+        # can reset the connection and hide the 409 from the editor. Drain only
+        # small, framed requests, after sending the error and releasing locks.
+        if (not self.close_connection or self._body_started or
+                getattr(self, "command", None) not in ("POST", "PUT") or
+                not hasattr(self, "headers") or self.headers.get("Transfer-Encoding")):
+            return
+        length = self.headers.get("Content-Length", "")
+        if not re.fullmatch(r"[0-9]{1,5}", length) or int(length) > 65536:
+            return
+        remaining = int(length)
+        deadline = time.monotonic() + .25
+        try:
+            while remaining and (timeout := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(timeout)
+                part = self.rfile.read1(remaining)
+                if not part:
+                    break
+                remaining -= len(part)
+        except OSError:
+            pass  # The response was already sent.
 
     def log_message(self, format, *args):
         # Avoid logging manuscript data, query strings, or authentication headers.
@@ -1379,6 +1521,7 @@ class Handler(BaseHTTPRequestHandler):
         length = int(length)
         if length > limit:
             raise APIError(413, "Request body too large")
+        self._body_started = True
         body = self.rfile.read(length)
         if len(body) != length:
             raise APIError(400, "Incomplete body")
@@ -1417,6 +1560,76 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._dispatch()
 
+    def _story(self, path, query, studio):
+        jobs, profiles = studio.story, self.server.profiles
+        if self.command in ("GET", "HEAD") and path == "/api/story/status":
+            args = self._query(query, {"compact"})
+            return self._json(dict(jobs.status(args.get("compact") == "1"), profile=profiles.public()))
+        if self.command in ("GET", "HEAD") and path == "/api/story/review":
+            args = self._query(query, {"chapterId", "proposalId"})
+            return self._json(studio.story_review.read(args.get("chapterId"), args.get("proposalId")))
+        if self.command != "POST":
+            raise StoryError("不支持的制本操作。", 405)
+        if query:
+            raise StoryError("制本参数只接受 JSON 请求体。")
+        body = self._payload(STATE_LIMIT if path in (
+            "/api/story/apply", "/api/story/draft", "/api/story/batch-preview",
+            "/api/story/arcs", "/api/story/arc-trial", "/api/story/recast") else 16384)
+        if not isinstance(body, dict):
+            raise StoryError("制本参数需要 JSON 对象。")
+        if path == "/api/story/profile":
+            if jobs.active:
+                raise StoryError("请先暂停制本，再修改服务。", 409)
+            return self._json(profiles.replace(body))
+        if path == "/api/story/models":
+            if jobs.active:
+                raise StoryError("请先暂停制本，再读取服务模型。", 409)
+            return self._json(profiles.list_models(body))
+        if path == "/api/story/check":
+            return self._json(profiles.check(body.get("profileId")))
+        if path == "/api/story/brief":
+            return self._json(story_brief.edit(jobs, body))
+        if path == "/api/story/arcs":
+            return self._json(story_arcs.edit(jobs, body))
+        if path == "/api/story/arc-proof":
+            return self._json(story_arcs.proof(jobs, body))
+        if path == "/api/story/arc-trial":
+            return self._json(story_arcs.trial(jobs, body))
+        if path == "/api/story/arc-plan":
+            return self._json(story_arc_ai.plan(jobs, body, profiles))
+        if path == "/api/story/arc-suggest":
+            return self._json(story_arc_ai.suggest(jobs, body, profiles))
+        if path == "/api/story/recast":
+            return self._json(studio.story_review.recast(body))
+        if path == "/api/story/plan":
+            return self._json(jobs.plan(body, profiles))
+        if path == "/api/story/replan":
+            return self._json(jobs.replan(body, profiles))
+        if path == "/api/story/step-result":
+            return self._json(story_step.read(jobs, body))
+        if path == "/api/story/start":
+            return self._json(jobs.start(body, profiles), 202)
+        if path == "/api/story/pause":
+            return self._json(jobs.pause(body), 202)
+        if path == "/api/story/resume":
+            return self._json(jobs.resume(body, profiles), 202)
+        if path == "/api/story/draft":
+            return self._json(studio.story_review.save_draft(body))
+        if path in ("/api/story/audition-options", "/api/story/audition"):
+            render = path == "/api/story/audition"
+            result = story_audition.handle(studio, body, render=render,
+                                           ready=getattr(self.server, "model_ready", None))
+            return self._json(result, 202 if render and not result["reused"] else 200)
+        if path == "/api/story/outline":
+            return self._json(story_outline.explore(jobs, body))
+        if path == "/api/story/batch-preview":
+            return self._json(studio.story_review.preview(body))
+        if path == "/api/story/apply":
+            return self._json(studio.story_review.apply(body))
+        if path == "/api/story/undo":
+            return self._json(studio.story_review.undo(body))
+        raise StoryError("未知制本操作。", 404)
+
     def _dispatch(self):
         try:
             parsed = urlsplit(self.path)
@@ -1426,6 +1639,8 @@ class Handler(BaseHTTPRequestHandler):
             studio = self.server.studio
             if self.command in ("POST", "PUT"):
                 self._origin()
+            if path.startswith("/api/story/"):
+                return self._story(path, parsed.query, studio)
             if path == "/api/state" and self.command in ("GET", "HEAD"):
                 return self._json(studio.state())
             if path == "/api/state" and self.command == "PUT":
@@ -1452,6 +1667,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(studio.jobs())
             if path == "/api/jobs" and self.command == "POST":
                 return self._json(studio.create_job(self._payload()), 202)
+            job_route = re.fullmatch(r"/api/jobs/([0-9a-f]{32})", path)
+            if job_route and self.command in ("GET", "HEAD"):
+                return self._json(studio.job_status(job_route[1]))
             cue_route = re.fullmatch(r"/api/jobs/([0-9a-f]{32})/cues", path)
             if cue_route and self.command in ("GET", "HEAD"):
                 return self._json(studio.cues(cue_route[1]))
@@ -1471,6 +1689,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.command not in ("GET", "HEAD"):
                 raise APIError(405, "Method not allowed")
             if path.startswith("/audio/"):
+                download_name = None
                 filename = path[len("/audio/"):]
                 review_audio = re.fullmatch(r"voices/review/(q4|q8|zipvoice|qwen3|indextts2|indextts25|cosyvoice3|voxcpm1)/([0-9a-f]{64})/([0-9a-f]{64})\.(wav|mp3)", filename)
                 if review_audio:
@@ -1487,25 +1706,31 @@ class Handler(BaseHTTPRequestHandler):
                     target = studio.data_dir / "media" / "demo.mp3"
                 elif filename.endswith(".mp3") and JOB_ID.fullmatch(filename[:-4]):
                     with studio.lock:
-                        if not any(job["id"] == filename[:-4] and job["status"] == "done" for job in studio.store["jobs"]):
+                        job = next((item for item in studio.store["jobs"]
+                                    if item["id"] == filename[:-4] and item["status"] == "done"), None)
+                        if job is None:
                             raise APIError(404, "Audio unavailable")
+                        download_name = audio_names(job)[1]
                     target = studio.data_dir / "jobs" / filename[:-4] / "audio.mp3"
                 else:
                     raise APIError(404, "Audio unavailable")
-                return self._file(target, "audio/wav" if target.suffix == ".wav" else "audio/mpeg", studio.data_dir)
+                return self._file(target, "audio/wav" if target.suffix == ".wav" else "audio/mpeg", studio.data_dir, download_name)
             relative = "index.html" if path == "/" else path.lstrip("/")
             if relative not in ("index.html", "style.css", "app.js") and not relative.startswith("assets/"):
                 raise APIError(404, "Not found")
             target = self.server.web_root / relative
             content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
             return self._file(target, content_type, self.server.web_root)
+        except StoryError as error:
+            self.close_connection = True
+            self._json({"error": str(error)}, error.status)
         except APIError as error:
             self.close_connection = True
             payload = {"error": str(error)}
             if error.voice_review is not None:
                 payload["voiceReview"] = error.voice_review
             self._json(payload, error.status)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
         except (ValueError, UnicodeError):
             self.close_connection = True
@@ -1514,7 +1739,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._json({"error": "Internal server error"}, 500)
 
-    def _file(self, target, content_type, boundary):
+    def _file(self, target, content_type, boundary, download_name=None):
         target, boundary = Path(target).resolve(), Path(boundary).resolve()
         try:
             target.relative_to(boundary)
@@ -1548,6 +1773,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(length))
             self.send_header("Accept-Ranges", "bytes")
+            if download_name:
+                self.send_header("Content-Disposition", "inline; filename*=UTF-8''" + quote(download_name, safe=""))
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Content-Type-Options", "nosniff")
             if status == 206:
@@ -1579,12 +1806,15 @@ def main():
     with single_instance(data_dir):
         studio = Studio(data_dir, model_root)
         server = Server(("127.0.0.1", port), studio)
+        # Native renderers and external media tools never need an analysis key.
+        os.environ.pop("AIREAD_STORY_KEY", None)
         print("AIRead Studio listening on 127.0.0.1:%d" % port, flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
+            studio.story.close()
             server.server_close()
 
 

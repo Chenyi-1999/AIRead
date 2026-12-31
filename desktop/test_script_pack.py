@@ -529,13 +529,17 @@ class PersistenceTests(unittest.TestCase):
                 archive.writestr("ch.xhtml", "<html><body><h1>第一章</h1><p>完整的电子书正文。</p></body></html>")
             full_value, full_files = full_cast_fixture()
             for name, raw in (("全书.airead", pack(full_value, full_files)), ("单章.airead", self.raw), ("普通.txt", "第一章\n原有文本导入。".encode()), ("普通.epub", epub.getvalue())):
-                connection = http.client.HTTPConnection("127.0.0.1", service.server_port, timeout=10)
-                connection.request("POST", "/desktop/books/import?name=" + quote(name), raw,
-                                   {"Cookie": f"{service.cookie}={service.secret}", "Origin": f"http://{service.netloc}",
-                                    "Content-Type": "application/octet-stream"})
-                response = connection.getresponse()
-                body = json.loads(response.read())
-                connection.close()
+                # Match the desktop upload timeout. A 66-voice pack performs
+                # 198 durable file flushes and can exceed 10s on a hard disk.
+                connection = http.client.HTTPConnection("127.0.0.1", service.server_port, timeout=120)
+                try:
+                    connection.request("POST", "/desktop/books/import?name=" + quote(name), raw,
+                                       {"Cookie": f"{service.cookie}={service.secret}", "Origin": f"http://{service.netloc}",
+                                        "Content-Type": "application/octet-stream"})
+                    response = connection.getresponse()
+                    body = json.loads(response.read())
+                finally:
+                    connection.close()
                 self.assertEqual(response.status, 200, body)
                 self.assertEqual(service.studio, self.work.studio)
                 self.assertEqual(body["active"], self.work.config["active"])

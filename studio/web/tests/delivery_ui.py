@@ -1,11 +1,16 @@
 """Browser check for the desktop-only per-line delivery control."""
 import copy
 import json
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 import threading
 
 from playwright.sync_api import sync_playwright, expect
+
+if not __package__:  # Support running this browser fixture directly.
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from studio.local_http import LocalHTTPServer
 
 
 WEB = Path(__file__).resolve().parents[1]
@@ -55,7 +60,7 @@ def run():
                  lines=[{"id": "line-1", "role": STATE["roles"][0]["id"], "text": "向前走。", "direction": ""}],
                  models=[{"id": "qwen3", "label": "Qwen3", "available": True}], jobs=[], voiceReview={"roles": []})
     SAVED = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     try:

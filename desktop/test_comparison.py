@@ -74,6 +74,38 @@ class ComparisonTests(unittest.TestCase):
         self.assertFalse(self.comp.active)
         return self.comp.status()
 
+    def test_review_audition_uses_the_selected_engine_without_confirming_or_publishing(self):
+        self.studio.book.chapters[CHAPTER]["model"] = "indextts25"
+        self.studio.open_chapter({"chapterId": CHAPTER, "rev": self.studio.store["state"]["rev"]})
+        before = self.studio.state()
+        self.assertEqual(before["voiceReview"]["scriptModel"], "indextts25")
+        line = before["lines"][0]
+        role = next(r for r in before["voiceReview"]["roles"] if r["roleId"] == line["role"])
+        self.assertEqual(role["status"], "ready")
+        selection = dict(libraryId=self.key, chapterId=CHAPTER, roleId=role["roleId"],
+                         sampleToken=role["sampleToken"])
+        request = dict(kind="line", lineId=line["id"], modelOverride="indextts25",
+                       rev=before["rev"], voiceAudition=selection)
+        for invalid in ({"sampleToken": "old"}, {"roleId": "other"}, {"chapterId": "first"},
+                        {"libraryId": "wrong"}):
+            with self.assertRaises(APIError):
+                self.studio.create_job(dict(request, voiceAudition={**selection, **invalid}))
+        with self.assertRaises(APIError):
+            self.studio.create_job({k: v for k, v in request.items() if k != "modelOverride"})
+        first = self.studio.create_job(request)
+        self.studio.queue.join()
+        self.assertEqual(first, self.studio.create_job(request))
+        self.assertNotEqual(first, self.studio.create_job(dict(request, modelOverride="qwen3")))
+        self.studio.queue.join()
+        self.assertEqual(self.calls, [("indextts25", line["id"]), ("qwen3", line["id"])])
+        after = self.studio.state()
+        self.assertEqual(after["preview"], before["preview"])
+        self.assertEqual(after["voiceReview"], before["voiceReview"])
+        self.assertFalse(self.studio.store["voiceApprovals"])
+        self.assertTrue(all(job["voiceAudition"]["roleId"] == line["role"] and job["comparison"]
+                            and "第001句" in job["downloadName"] for job in after["jobs"]))
+        self.assertFalse(self.work.storage.output.exists())
+
     def test_twelve_comparisons_are_serial_distinct_and_editor_is_untouched(self):
         selection = self.comp.selection()
         self.assertEqual([row["id"] for row in selection["lines"]], [s[0] for s in SAMPLES])

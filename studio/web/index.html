@@ -4,10 +4,18 @@
   <meta charset="utf-8"/>
   <meta content="width=device-width, initial-scale=1" name="viewport"/>
   <meta content="#f6f5f1" name="theme-color"/>
+  <meta content="light dark" name="color-scheme"/>
+  <link rel="icon" href="/assets/mark.svg" type="image/svg+xml"/>
+  <script src="/assets/theme.js"></script>
   <title>
    声间 · Audio Studio
   </title>
   <link href="/style.css" rel="stylesheet"/>
+  <link href="/assets/workbench.css" rel="stylesheet"/>
+  <link href="/assets/story.css" rel="stylesheet"/>
+  <link href="/assets/outline.css" rel="stylesheet"/>
+  <link href="/assets/manuscript.css" rel="stylesheet"/>
+  <link href="/assets/character-arcs.css" rel="stylesheet"/>
   <script src="/app.js" type="module">
   </script>
  </head>
@@ -16,7 +24,7 @@
    跳到工作区
   </a>
   <aside aria-label="主导航" class="sidebar">
-   <a aria-label="声间工作台首页" class="brand" href="/">
+   <a aria-label="返回章节剧本" class="brand" href="#workspace" id="home-link">
     <span aria-hidden="true" class="brand-mark">
      <i>
      </i>
@@ -35,7 +43,7 @@
     </span>
    </a>
    <div class="workspace-label">
-    创作工作区
+    创作
    </div>
    <nav>
     <button class="nav-item active" data-view="script">
@@ -47,6 +55,10 @@
      <span class="nav-count" id="nav-line-count">
       —
      </span>
+    </button>
+    <button class="nav-item" data-view="story" title="分析情节、人物与演绎">
+     <span data-icon="story"></span><span>情节制本</span>
+     <span class="nav-count" id="nav-story-count" hidden></span>
     </button>
     <button aria-label="全书角色" class="nav-item" data-view="roles" title="全书角色">
      <span data-icon="users">
@@ -109,13 +121,22 @@
      </strong>
     </div>
     <div class="topbar-actions">
+     <div id="appearance" role="radiogroup" aria-label="界面配色">
+      <label title="跟随系统"><input type="radio" name="appearance" value="system" aria-label="跟随系统" checked/><span data-icon="screen"></span></label>
+      <label title="浅色模式"><input type="radio" name="appearance" value="light" aria-label="浅色模式"/><span data-icon="sun"></span></label>
+      <label title="深色模式"><input type="radio" name="appearance" value="dark" aria-label="深色模式"/><span data-icon="moon"></span></label>
+     </div>
      <span class="save-status" id="save-status" role="status">
       正在加载
      </span>
-     <button class="button subtle" id="import-open">
+     <button class="button subtle" id="import-open" title="导入本章文本" aria-label="导入本章文本">
       <span data-icon="upload">
       </span>
-      导入本章文本
+      <span>导入本章文本</span>
+     </button>
+     <button class="button subtle" id="back-to-script" title="回到当前章节剧本" aria-label="回到当前章节剧本">
+      <span data-icon="previous"></span>
+      <span>回到剧本</span>
      </button>
      <button class="button" id="save-button">
       <span data-icon="check">
@@ -133,6 +154,10 @@
      <span data-icon="close">
      </span>
     </button>
+   </div>
+   <div class="notice error" id="desktop-unavailable" role="alert" hidden>
+    <span>桌面工具未能完整载入。重新加载前会保存当前编辑。</span>
+    <button class="text-button" id="retry-desktop" type="button">重新加载</button>
    </div>
    <main id="workspace" tabindex="-1">
     <section class="page-heading">
@@ -171,7 +196,7 @@
        </div>
       </div>
       <div class="generation-actions">
-       <button class="button" id="review-chapter-voices" hidden>确认角色声线</button>
+       <button class="button" id="review-chapter-voices" aria-label="确认角色声线" title="确认角色声线" hidden><span>确认角色</span>声线</button>
        <label class="model-picker">
         <span>
          合成模型
@@ -241,6 +266,7 @@
           </span>
           <input aria-label="查找台词、演绎、角色或行号" id="script-search" placeholder="查找台词 / 行号" type="search"/>
          </label>
+         <button type="button" id="edit-focus" class="button small subtle" aria-label="专注编辑" aria-keyshortcuts="Alt+Shift+F" title="专注编辑 (Alt+Shift+F)"><span data-icon="focus"></span><span>专注</span></button>
          <button class="button small subtle" id="add-line">
           <span data-icon="plus">
           </span>
@@ -251,18 +277,38 @@
        <div class="script-filters">
         <label class="dialogue-picker" for="dialogue-role"><span data-icon="users"></span><span>查看人物对白</span><select id="dialogue-role" aria-label="筛选当前章节说话人"><option value="">全部说话人</option></select></label>
         <button class="text-button" id="clear-script-filters" hidden>显示全章</button>
+        <span id="script-summary" role="status">正在载入章节内容…</span>
+        <button class="button small story-shortcut" id="script-analyze"><span data-icon="story"></span><span id="chapter-story-label">分析本章</span></button>
        </div>
        <div class="script-meta">
-        <span id="script-summary" role="status">
-         正在载入章节内容…
-        </span>
-        <span id="editor-meta-label">
-         文字与演绎
-        </span>
-        <span id="delivery-note" hidden>
-         节奏只影响语速、停顿和音高，不会朗读选项名称
-        </span>
+        <span id="delivery-note" hidden>演绎只控制声音表现，不会朗读选项名称</span>
        </div>
+       <div class="editor-toolbar">
+        <div class="editing-actions" role="group" aria-label="编辑台词">
+         <button type="button" class="icon-button" id="script-undo" aria-label="撤销台词编辑" title="撤销台词编辑 (Ctrl+Z)" disabled><span data-icon="undo"></span></button>
+         <button type="button" class="icon-button" id="script-redo" aria-label="重做台词编辑" title="重做台词编辑 (Ctrl+Y)" disabled><span data-icon="redo"></span></button>
+         <span class="tool-divider"></span>
+         <button type="button" class="edit-tool" id="script-split" aria-label="从光标处拆分台词" title="从光标处拆分台词 (Ctrl+Enter)" disabled><span data-icon="split"></span><span>拆分</span></button>
+         <button type="button" class="edit-tool" id="script-join" aria-label="合并下一句" title="合并下一句 (Ctrl+Shift+Enter)" disabled><span data-icon="merge"></span><span>合并</span></button>
+        </div>
+        <span id="edit-current" class="edit-current" aria-live="polite"></span>
+        <button type="button" class="edit-tool" id="listen-from-line" hidden disabled title="先选择一句台词"><span data-icon="play"></span>从这句开始听</button>
+        <button type="button" class="edit-tool" id="edit-display" aria-label="剧本显示与快捷键" title="剧本显示与快捷键" aria-haspopup="dialog"><span data-icon="text"></span><span>显示</span></button>
+        <button type="button" class="edit-tool" id="proof-open" aria-label="本机快速校听" title="本机快速校听，使用系统朗读声线"><span data-icon="headphones"></span>校听</button>
+        <div id="chapter-listening" role="group" aria-label="整章连听" hidden>
+         <button type="button" id="listening-toggle" class="icon-button"></button>
+         <div class="listening-position">
+          <strong id="listening-line"></strong>
+          <span id="listening-time"></span>
+         </div>
+         <span id="listening-text"></span>
+         <button type="button" id="listening-follow" aria-pressed="true" title="自动滚动到当前播放的台词">跟随台词</button>
+         <button type="button" id="listening-locate" title="在剧本中找到当前播放的台词">定位</button>
+         <button type="button" id="listening-stop" class="icon-button" aria-label="结束连听" title="结束连听"><span data-icon="close"></span></button>
+        </div>
+       </div>
+       <div id="proof-panel" hidden></div>
+       <div class="line-pages" id="line-pages-top" hidden></div>
        <div class="script-lines" id="script-lines">
         <div class="loading-placeholder">
          <span>
@@ -310,20 +356,36 @@
      </div>
 
     </section>
+    <section class="view" hidden id="story-view" aria-labelledby="story-title"></section>
     <section class="view" hidden="" id="roles-view">
-     <div class="section-toolbar standalone">
-      <div>
-       <p class="muted">
-        声线设置在全书共用，卡片显示当前章节的台词数。
-       </p>
+     <div class="section-toolbar standalone cast-mode-bar">
+      <div id="roles-mode" class="roles-mode" role="group" aria-label="角色工作区" hidden>
+       <button type="button" id="cast-directory-open" aria-controls="roles-directory" aria-pressed="true">角色资料</button>
+       <button type="button" id="cast-studio-open" aria-controls="desktop-cast" aria-pressed="false">试配换声<span id="cast-task-note" hidden>进行中</span></button>
       </div>
+      <button class="button" id="cast-arcs" aria-haspopup="dialog"><span data-icon="users"></span>人物设定</button>
       <button class="button primary" id="add-role-page">
        <span data-icon="plus">
        </span>
        新增角色
       </button>
      </div>
-     <div class="roles-grid" id="roles-grid">
+     <div id="roles-directory">
+      <div class="cast-filter-bar">
+      <label class="cast-query"><span data-icon="search"></span>
+       <input type="search" id="cast-query" aria-label="查找全书角色、别名和声音" placeholder="角色、别名、音色或人设"/>
+      </label>
+      <select id="cast-filter" aria-label="按出场和声线筛选">
+       <option value="all">全书角色</option>
+       <option value="speaking">本章有台词</option>
+       <option value="other">本章未出场</option>
+       <option value="pending">本章声线待确认</option>
+      </select>
+      <span id="cast-filter-count" role="status"></span>
+      <button class="text-button" id="cast-clear" hidden>清除筛选</button>
+     </div>
+      <div class="roles-grid" id="roles-grid">
+      </div>
      </div>
     </section>
     <section class="view" hidden="" id="jobs-view">
@@ -447,11 +509,21 @@
    </form>
    <div class="modal-content">
     <p class="voice-review-summary" id="voice-review-summary" role="status"></p>
-    <p class="help-text">可自由试听片段，也可一键确认。这里仅确认本次列出的角色，同一本书后续章节会沿用。若要调整音色，关闭后可在右侧修改人物设置。</p>
+    <div class="voice-trial-settings" id="voice-trial-settings" hidden>
+     <div class="voice-trial-model-row">
+      <label for="voice-review-model">试听模型</label>
+      <select id="voice-review-model" aria-describedby="voice-trial-hint"></select>
+      <span id="voice-trial-previous" hidden></span>
+      <label id="voice-trial-use" hidden><input type="checkbox" id="voice-review-apply">也用于本次生成</label>
+     </div>
+     <p class="help-text" id="voice-trial-hint"></p>
+    </div>
+    <p class="help-text voice-web-intro">可逐个试听后确认，也可一键确认。同一本书的后续章节会沿用已确认的声线。</p>
     <div class="voice-review-list" id="voice-review-list"></div>
     <p class="form-error" id="voice-review-error" role="alert" hidden></p>
    </div>
    <div class="modal-footer">
+    <span class="voice-review-note">已确认的声线可在本书后续章节沿用</span>
     <button class="button" id="voice-review-prepare">生成待试听声线</button>
     <button class="button" id="voice-review-confirm-all" hidden>确认已就绪声线</button>
     <button class="button primary" id="voice-review-continue" disabled>完成</button>

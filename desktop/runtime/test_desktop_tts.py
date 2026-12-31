@@ -10,6 +10,7 @@ from unittest.mock import patch
 import wave
 
 from studio.desktop_tts import BASE, DESIGN, CODEC, DesktopTTS, DesktopTTSCancelled
+from studio import device_policy
 
 
 class AdapterTests(unittest.TestCase):
@@ -45,6 +46,15 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.command[self.command.index("--device") + 1], "CPU")
         self.assertEqual(self.text, "你好。")
         self.assertFalse(list(self.output.parent.glob(".qwen-*")))
+
+    def test_auto_device_routes_this_model_only_without_rewriting_preferences(self):
+        self.tts.device = "auto"
+        with patch.object(self.tts, "_run", side_effect=self.produce), \
+                patch("studio.desktop_tts.device_policy.runtime_device", return_value="cpu") as choose:
+            self.tts.synthesize("你好。", self.output, direction="沉稳男声")
+            choose.assert_called_once_with("qwen3", "auto")
+        self.assertEqual(self.command[self.command.index("--device") + 1], "CPU")
+        self.assertEqual(self.tts.device, "auto")
 
     def test_clone_carries_exact_transcript_without_design_flag(self):
         reference = self.root / "参考.wav"
@@ -128,6 +138,48 @@ class AdapterTests(unittest.TestCase):
             self.tts._run([sys.executable, "-c", "import sys; sys.exit(2)"],
                           "text", self.root / "cuda.log", None)
         self.assertIsNone(self.tts.last_device)
+
+    def test_auto_retries_only_a_failing_cuda_process_in_a_fresh_folder(self):
+        self.tts.device = "auto"
+        self.output.parent.mkdir()
+        self.output.write_bytes(b"previous")
+        commands = []
+        original = self.tts._run
+
+        def run(command, text, log, cancel):
+            commands.append(command)
+            self.assertEqual(self.output.read_bytes(), b"previous")
+            self.assertEqual(text, "没关系。")
+            if len(commands) == 1:
+                Path(command[command.index("-o") + 1]).write_bytes(b"truncated")
+                original([sys.executable, "-c", "import sys; sys.stderr.write('CUDA error: out of memory');sys.exit(2)"],
+                         text, log, cancel)
+            else:
+                self.produce(command, text, log, cancel)
+
+        with patch.object(device_policy, "runtime_device", return_value="auto"), \
+                patch.object(self.tts, "_run", side_effect=run):
+            self.tts.synthesize("没关系。", self.output, direction="平静")
+        first, second = commands
+        self.assertNotIn("--device", first)
+        self.assertEqual(second[second.index("--device") + 1], "CPU")
+        self.assertNotEqual(first[first.index("-o") + 1], second[second.index("-o") + 1])
+        for flag in ("--seed", "--model", "--instruct"):
+            self.assertEqual(first[first.index(flag) + 1], second[second.index(flag) + 1])
+        self.assertEqual(self.output.read_bytes()[:4], b"RIFF")
+        self.assertFalse(list(self.output.parent.glob(".qwen-*")))
+
+    def test_cancel_during_cuda_failure_prevents_starting_a_second_child(self):
+        self.tts.device = "auto"
+        cancelled = threading.Event()
+        def stop(*args):
+            cancelled.set()
+            raise device_policy.CudaMemoryError()
+        with patch.object(device_policy, "runtime_device", return_value="auto"), \
+                patch.object(self.tts, "_run", side_effect=stop) as child, self.assertRaises(DesktopTTSCancelled):
+            self.tts.synthesize("停止。", self.output, direction="平静", cancel=cancelled)
+        self.assertEqual(child.call_count, 1)
+        self.assertFalse(self.output.exists())
 
     def test_forced_cuda_refuses_cpu_result(self):
         self.tts.device = "cuda"

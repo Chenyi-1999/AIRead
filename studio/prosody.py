@@ -8,6 +8,11 @@ import hashlib
 import json
 import re
 
+try:
+    from . import acting
+except ImportError:
+    import acting
+
 
 VERSION = 1
 DELIVERIES = ("auto", "plain", "watch", "action", "urgent", "turn", "release")
@@ -84,10 +89,15 @@ def plan(lines, roles):
         if blocked:
             scene = False
         phase = mode if mode != "auto" else _phase(text, direction, True) if scene else "plain"
-        # Li's composed dialogue is not the narrator's battle excitement. His
-        # explicit per-line override remains authoritative.
-        composed = "李追远" in role.get("name", "") and bool(re.search(
-            r"镇定|冷静|从容|沉着|平静|沉稳", direction + role.get("traits", "")))
+        # The speaker's composure is a performance choice, not a hard-coded
+        # character name. Keep an explicit reaction above the role's defaults.
+        emotion = acting.fields(line)
+        # General traits ("从容果断") should not flatten a sudden warning
+        # or the transition from reassurance to an order in the same line.
+        composed = role.get("name") != "旁白" and (
+            emotion.get("emotion") == "calm" or
+            (not emotion and not re.search(r"惊恐|失声|慌乱|怒吼|慌张|崩溃|转为|再下令", direction)
+             and bool(re.search(r"镇定|冷静|从容|沉着|平静|沉稳", direction))))
         if mode == "auto" and phase != "plain" and composed:
             phase = "watch"
         context = [{key: item.get(key, "") for key in ("id", "role", "text", "direction", "delivery")}
@@ -95,7 +105,7 @@ def plan(lines, roles):
         scope = {"version": VERSION, "context": context, "roleName": role.get("name", ""),
                  "roleTraits": role.get("traits", "")}
         digest = hashlib.sha256(json.dumps(scope, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-        result.append({"delivery": mode, "phase": phase, "scene": scene,
+        result.append({**emotion, "delivery": mode, "phase": phase, "scene": scene,
                        "composed": composed, "contextHash": digest, "prosodyVersion": VERSION})
     return result
 

@@ -1,15 +1,20 @@
 """Browser regression for per-role and batch model selection."""
-from http.server import ThreadingHTTPServer
 import threading
+import os
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
+
+if not __package__:  # Support running this browser fixture directly.
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from studio.local_http import LocalHTTPServer
 
 from desktop.test_comparison_ui import Handler
 
 
 def test_cast_model_selection():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     roles = [dict(id=key, name=name, text="我们先到这里看看。", chapterId="ch-20", lineId=f"line-{key}",
@@ -137,7 +142,7 @@ def test_cast_model_selection():
             expect(hero.locator("[data-role-model]")).to_be_disabled()
             page.evaluate("blockCast(false)")
             expect(hero.locator("[data-role-start]")).to_be_enabled()
-            artifacts = Path("D:/A_GPT/AIRead-Desktop-QA/model-selection-ui")
+            artifacts = Path(os.environ.get("AIREAD_UI_ARTIFACTS") or Path("D:/A_GPT/AIRead-Desktop-QA/model-selection-ui"))
             artifacts.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=str(artifacts / "cast-desktop.png"), full_page=True)
             page.set_viewport_size({"width": 390, "height": 844})

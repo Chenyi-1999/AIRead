@@ -26,7 +26,6 @@ class DesktopBatch:
         self.workspace, self.models = workspace, models
         self.model_ready = model_ready or (lambda model: models.status()["ready"])
         self._thread = None
-        self._wake = threading.Event()
         self._job = None
         self._studio = None
         self._state = self._empty()
@@ -60,7 +59,9 @@ class DesktopBatch:
                     state.update({key: value for key, value in saved.items() if key in state})
                     # A new process always waits for an explicit user action.
                     if state["phase"] in ("running", "stopping"):
-                        state.update(phase="stopped", error="上次配音已中断，可从未完成章节继续")
+                        # Only the resume cursor survives a crashed worker.
+                        state.update(phase="stopped", error="上次配音已中断，可从未完成章节继续",
+                                     currentChapterId="", currentChapter="", currentJobId="")
                     state.update(active=False, stopRequested=False)
                 except (OSError, ValueError, TypeError):
                     # A damaged checkpoint may have selected a narrow range.
@@ -236,8 +237,7 @@ class DesktopBatch:
                     if not chapters:
                         raise APIError(409, "所选范围内没有需要更新这些角色的已有成片。")
                 self._cache_overview(studio, published)
-                next_id = next((chapter_id for chapter_id in chapters if (recast_roles or chapter_id not in published)
-                                and studio.chapter_has_speech(chapter_id)), "")
+                next_id = self._next_chapter(studio, chapters, published, recast_roles)
                 if next_id:
                     state, _ = studio._read_chapter(next_id)
                     self._require_models(studio, state, selected_model, recast_roles=recast_roles,
@@ -255,7 +255,6 @@ class DesktopBatch:
             except Exception:
                 self._state = previous
                 raise
-            self._wake.clear()
             self._thread = threading.Thread(target=self._run, args=(studio, chapters, published),
                                             name="desktop-book-batch", daemon=True)
             try:
@@ -273,7 +272,6 @@ class DesktopBatch:
             if self.active:
                 self._state.update(stopRequested=True, phase="stopping")
                 self._persist()
-                self._wake.set()
             return self.status()
 
     def _finish(self, phase, error=""):
@@ -286,6 +284,15 @@ class DesktopBatch:
     def _same_workspace(self, studio):
         if self.workspace.studio is not studio or studio.closed:
             raise RuntimeError("作品已切换或关闭，连续生成已暂停，请在目标作品手动继续")
+
+    @staticmethod
+    def _next_chapter(studio, chapters, published, recast_roles, start=0):
+        # Do not copy the entire remaining range for every completed chapter.
+        for index in range(start, len(chapters)):
+            key = chapters[index]
+            if (recast_roles or key not in published) and studio.chapter_has_speech(key):
+                return key
+        return ""
 
     def _run(self, studio, chapters, published):
         try:
@@ -309,7 +316,12 @@ class DesktopBatch:
                             self._state["processed"] += 1
                             continue
                         self._state.update(nextChapterId=chapter_id, nextChapter=self._state["currentChapter"])
-                        self._persist()
+                        # Start and each successful publication already commit
+                        # the next chapter. Persist again only after real skips
+                        # or when a previously published file disappeared.
+                        saved = self._records.get(self._state["bookId"], {})
+                        if saved.get("nextChapterId") != chapter_id or saved.get("processed") != self._state["processed"]:
+                            self._persist()
                         state, _ = studio._read_chapter(chapter_id)
                         selected_model = self._state["generationModel"]
                         self._require_models(studio, state, selected_model, recast_roles=recast_roles,
@@ -339,14 +351,19 @@ class DesktopBatch:
                                     raise RuntimeError("章节任务结束但缺少有效 MP3，请检查存储后重试")
                                 self._state["completed"] += 1
                                 self._state["processed"] += 1
-                                following = next((target for target in chapters[position + 1:]
-                                    if (recast_roles or target not in published) and studio.chapter_has_speech(target)), "")
+                                following = self._next_chapter(studio, chapters, published, recast_roles, position + 1)
                                 self._state.update(nextChapterId=following,
                                     nextChapter=studio.book.chapters[following]["name"] if following else "")
+                                # The terminal checkpoint already includes the last
+                                # publication. Never expose a completed range as
+                                # running, or write and flush that extra checkpoint.
+                                # Trailing empty/published entries must still be counted.
+                                if position + 1 == len(chapters):
+                                    self._finish("stopped" if self._state["stopRequested"] else "done")
+                                    return
                                 self._persist()
                                 break
-                    self._wake.wait(.25)
-                    self._wake.clear()
+                    studio.wait_for_render(self._job)
             with self.workspace.lock:
                 self._finish("stopped" if self._state["stopRequested"] else "done")
         except APIError as exc:

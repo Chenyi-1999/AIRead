@@ -1,10 +1,34 @@
+import {installVoiceTrials} from './assets/voice-trial.js';
+import {chapterTimeline, playingLine} from './assets/chapter-listen.js';
 import {
   parseScriptText
 } from './assets/script-parser.js';
+import {deliveryPresets, emotionFields, setEmotion, feelingName, performanceGuide} from './assets/acting.js';
+import {mountStory} from './assets/story.js';
+import {lineHistory, splitLine, joinLines, pageForLines, pageLimit} from './assets/line-edits.js';
+import {installDisplay} from './assets/display.js';
+import {installProof} from './assets/proof.js';
+import {roleForm, connectAliases, filterRoles} from './assets/roles.js';
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 const icons = {
+  focus: 'M3 9V4a1 1 0 0 1 1-1h5 M15 3h5a1 1 0 0 1 1 1v5 M21 15v5a1 1 0 0 1-1 1h-5 M9 21H4a1 1 0 0 1-1-1v-5 M8 10h8 M8 14h5',
+  restore: 'M9 3v6H3 m12-6v6h6 M3 15h6v6 M21 15h-6v6',
+  story: 'M5 4h14v16H5z M8 8h8 M8 12h3 M8 16h3 M15 11v6 M12 14h6',
+  screen: 'M3 4h18v13H3z M8 21h8 M12 17v4',
+  sun: 'M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10 M12 2v2 M12 20v2 M2 12h2 M20 12h2 M5 5l1.5 1.5 M17.5 17.5 19 19 M19 5l-1.5 1.5 M5 19l1.5-1.5',
+  moon: 'M20.8 13A9 9 0 0 1 11 3.2 9 9 0 1 0 20.8 13z',
+  lock: 'M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3',
+  unlock: 'M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0 M12 14v3',
+  undo: 'M4 9h9a6 6 0 0 1 0 12H9 M9 4 4 9l5 5',
+  redo: 'M20 9h-9a6 6 0 0 0 0 12h4 M15 4l5 5-5 5',
+  merge: 'M5 4v3c0 3 7 3 7 7v6 M19 4v3c0 3-7 3-7 7 M8 16l4 4 4-4',
+  text: 'M4 6V4h16v2 M12 4v16 M8 20h8',
+  split: 'M9 9 20 20 M9 15 20 4 M9 6a3 3 0 1 0 0 .1 M9 18a3 3 0 1 0 0 .1',
+  stop: 'M5 5h14v14H5z',
+  sliders: 'M4 6h16 M4 12h16 M4 18h16 M8 4v4 M16 10v4 M10 16v4',
+  more: 'M5 11v2 M12 11v2 M19 11v2',
   script: 'M5 3h10l4 4v14H5z M14 3v5h5 M8 12h8 M8 16h6',
   users: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M17 4a4 4 0 0 1 0 8 M22 21v-2a4 4 0 0 0-3-3.87',
   history: 'M3 11a9 9 0 1 1 2 7 M3 4v7h7 M12 7v5l3 2',
@@ -38,10 +62,6 @@ const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({
 } [c]));
 const uid = prefix => `${prefix}-${crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36)+Math.random().toString(36).slice(2)}`;
 const palette = ['#8570ae', '#597d8c', '#b18a64', '#788b72', '#ad7290', '#687ead'];
-const deliveryPresets = [
-  ['auto', '跟随场景'], ['plain', '常规'], ['watch', '对峙'],
-  ['action', '交锋'], ['urgent', '急令'], ['turn', '转折'], ['release', '收势']
-];
 let state = {
   rev: 0,
   title: '未命名作品',
@@ -89,6 +109,14 @@ let voiceReviewScope = null,
   voiceReviewBusy = false,
   pendingVoiceGeneration = null;
 const audio = $('#audio-player');
+let story = null;
+let reviewSave = null;
+let proof = null;
+let linePage = 0, matchingLines = [];
+const history = lineHistory({notify: ({canUndo, canRedo}) => {
+  $('#script-undo').disabled = !canUndo;
+  $('#script-redo').disabled = !canRedo;
+}});
 
 function hydrateIcons(root = document) {
   $$('[data-icon]', root).forEach(el => {
@@ -173,14 +201,30 @@ function connection(ok) {
   updateStatus();
 }
 
+function updateSaveStatus() {
+  const pending = !!reviewSave?.pending;
+  const failed = !!reviewSave?.error;
+  const label = switchingChapter ? '正在打开章节…' : failed ? '核对草稿未保存'
+    : pending ? '正在保存草稿…' : saving ? '正在保存…' : dirty ? '有未保存修改'
+    : !loaded ? '尚未连接' : currentView === 'story' && reviewSave?.count ? '草稿已存，尚未采用' : '已保存';
+  const info = $('#save-status'), button = $('#save-button');
+  if (info.textContent !== label) info.textContent = label;
+  info.classList.toggle('dirty', dirty || pending);
+  button.disabled = !(dirty || pending) || !!saving || !connected || switchingChapter;
+  const action = failed ? '重试保存' : saving ? '保存中' : pending ? '保存草稿' : '保存';
+  if (button.getAttribute('aria-label') !== action) {
+    button.setAttribute('aria-label', action);
+    button.title = action;
+    button.dataset.shortLabel = failed ? '重试' : '保存';
+    button.innerHTML = icon(saving || failed ? 'refresh' : 'check') + '<span>' + action + '</span>';
+  }
+}
+
 function updateStatus() {
-  $('#save-status').textContent = switchingChapter ? '正在打开章节…' : saving ? '正在保存…' : dirty ? '有未保存修改' : loaded ? '已保存' : '尚未连接';
-  $('#save-status').classList.toggle('dirty', dirty);
-  $('#save-button').disabled = !dirty || !!saving || !connected || switchingChapter;
+  updateSaveStatus();
   $('#import-open').disabled = switchingChapter;
   $('#workspace').inert = switchingChapter;
   $('#generate-chapter').disabled = !connected || operation || switchingChapter || !state.lines.length;
-  $('#save-button').innerHTML = icon(saving ? 'refresh' : 'check') + (saving ? '保存中' : '保存');
   updateChapterControls();
 }
 
@@ -209,6 +253,8 @@ function persistDraft() {
 }
 
 function change() {
+  followPlayback(false);
+  proof?.stop();
   window.dispatchEvent(new Event('airead:script-changed'));
   dirty = true;
   editVersion++;
@@ -245,6 +291,8 @@ async function restoreDraft() {
 }
 
 function resetChapterPlayback() {
+  resetLineEditor();
+  followPlayback(false);
   audio.pause();
   audio.removeAttribute('src');
   audio.load();
@@ -275,6 +323,8 @@ async function loadState(force = false, expectedBookId = null) {
       resetChapterPlayback();
     }
     if (state.libraryId !== next.libraryId) {
+      $('#cast-query').value = '';
+      $('#cast-filter').value = 'all';
       library = null;
       catalogStatus = 'all';
       chapterOptionsMarkup = libraryStatsMarkup = catalogMarkup = '';
@@ -283,6 +333,7 @@ async function loadState(force = false, expectedBookId = null) {
       chapterCues.clear();
       cueRequests.clear();
     }
+    resetLineEditor();
     state = next;
     serverRevision = next.rev;
     stateEpoch++;
@@ -301,6 +352,7 @@ async function loadState(force = false, expectedBookId = null) {
     if (!force && !replacingDraft && requestedVersion === editVersion) {
       await restoreDraft();
     } else if (!dirty) removeDraft();
+    story?.enter();
     schedulePoll();
     return true;
   } catch (error) {
@@ -311,6 +363,10 @@ async function loadState(force = false, expectedBookId = null) {
   }
 }
 async function save() {
+  if (story?.unsaved() && !await story.flush()) {
+    notice('核对草稿尚未保存，请重试或载入最新草稿。', '返回核对', () => setView('story'), true);
+    return false;
+  }
   if (saving) return saving;
   if (!dirty) return true;
   if (!connected) {
@@ -364,6 +420,11 @@ async function save() {
 $('#save-button').onclick = () => save();
 $('#reconnect').onclick = () => loadState();
 window.addEventListener('beforeunload', event => {
+  if (story?.unsaved()) {
+    story.flush();
+    event.preventDefault();
+    event.returnValue = '';
+  }
   if (dirty) {
     persistDraft();
     event.preventDefault();
@@ -393,15 +454,20 @@ function updateCounts() {
   $('#script-count').textContent = `${state.lines.length} 句`;
   $('#role-count').textContent = chapterRoles;
   $('#character-count').textContent = `${state.lines.reduce((sum,line)=>sum+line.text.replace(/\s/g,'').length,0).toLocaleString('zh-CN')} 字`;
-  const assignedDirections = state.lines.filter(line => line.direction?.trim()).length;
-  $('#script-summary').textContent = `本章 ${chapterRoles} 位角色 · ${assignedDirections}/${state.lines.length} 句已设演绎`;
+  const assignedDirections = state.lines.filter(line => line.direction?.trim() ||
+    (line.emotion && line.emotion !== 'auto') || (line.delivery && line.delivery !== 'auto')).length;
+  const currentRole = chapterRoles === 1 && state.roles.find(role => role.id === state.lines[0].role);
+  const unassigned = !assignedDirections && (currentRole?.name === '旁白' || currentRole?.id === 'narrator') &&
+    state.lines.some(line => /[“「『"]/.test(line.text));
+  $('#script-summary').textContent = unassigned ? '目前仅旁白 · 可先识别人物对白'
+    : `本章 ${chapterRoles} 位角色 · ${assignedDirections}/${state.lines.length} 句已设演绎`;
   $('#generate-summary').textContent = `${state.lines.length} 句 · ${chapterRoles} 位角色`;
   const pendingVoices = state.voiceReview?.pendingCount;
   if (!dirty && pendingVoices > 0) $('#generate-summary').textContent += ` · ${pendingVoices} 位声线待确认`;
   $('#review-chapter-voices').hidden = !state.voiceReview;
   if (dialogueRole || $('#script-search').value.trim()) {
     const roleName = state.roles.find(role => role.id === dialogueRole)?.name;
-    $('#script-summary').textContent = `${roleName ? `「${roleName}」· ` : ''}显示 ${$$('.script-line').length} 句 / 全章 ${state.lines.length} 句`;
+    $('#script-summary').textContent = `${roleName ? `「${roleName}」· ` : ''}显示 ${matchingLines.length} 句 / 全章 ${state.lines.length} 句`;
   }
   $('#clear-script-filters').hidden = !dialogueRole && !$('#script-search').value;
 }
@@ -593,17 +659,23 @@ $('#catalog-list').onclick = event => {
   else openChapter(button.dataset.chapterId);
 };
 
-function setView(view) {
+function setView(view, {fromChapter = false} = {}) {
+  if (view !== 'script') display.exit();
+  if (view !== 'script') proof?.close();
+  if (currentView !== view) window.dispatchEvent(new Event('airead:view-changed'));
   currentView = view;
-  ['script', 'roles', 'jobs'].forEach(name => {
+  document.documentElement.dataset.activeView = view;
+  updateSaveStatus();
+  ['script', 'story', 'roles', 'jobs'].forEach(name => {
     $(`#${name}-view`).hidden = name !== view;
-    const nav = $(`[data-view="${name}"]`);
+    const nav = $(`button[data-view="${name}"]`);
     nav.classList.toggle('active', name === view);
     if (name === view) nav.setAttribute('aria-current', 'page');
     else nav.removeAttribute('aria-current');
   });
   const titles = {
     script: '章节剧本',
+    story: '情节制本',
     roles: '全书角色',
     jobs: '生成记录'
   };
@@ -611,13 +683,26 @@ function setView(view) {
   $('#view-label').textContent = titles[view];
   $('#page-subtitle').textContent = {
     script: '选择章节后，可生成整章或逐句调整。',
+    story: '先核对情节和说话人，再采用演绎建议。',
     roles: '管理全书共用的人物音色、人设与混音参数。',
     jobs: '查看生成进度，回听与下载音频。'
   } [view];
   if (view === 'roles') renderRoleCards();
   if (view === 'jobs') refreshJobs();
+  if (view === 'script') requestAnimationFrame(resizeAllLines);
+  story?.enter(fromChapter);
 }
-$$('[data-view]').forEach(button => button.onclick = () => setView(button.dataset.view));
+$$('button[data-view]').forEach(button => button.onclick = () => setView(button.dataset.view));
+$('#script-analyze').onclick = () => setView('story', {fromChapter: true});
+$('#back-to-script').onclick = () => {
+  setView('script');
+  $('#workspace').focus();
+};
+$('#home-link').onclick = event => {
+  event.preventDefault();
+  setView('script');
+  $('#workspace').focus();
+};
 
 function roleColor(role) {
   return /^#[0-9a-f]{6}$/i.test(role?.color) ? role.color : palette[Math.max(0, state.roles.findIndex(r => r.id === role?.id)) % palette.length];
@@ -642,7 +727,8 @@ function chapterPlayback() {
 function refreshLineAudio() {
   lineAudio = new Map();
   const chapter = chapterPlayback();
-  const complete = jobs.filter(job => job.kind === 'line' && !job.comparison && (job.chapterId || null) === (state.chapterId || null) && job.url && jobDone(job));
+  const complete = jobs.filter(job => job.kind === 'line' && !job.comparison && !job.storySample &&
+    (job.chapterId || null) === (state.chapterId || null) && job.url && jobDone(job));
   if (chapter) complete.push(chapter);
   complete.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   for (const job of complete) {
@@ -665,13 +751,8 @@ async function loadChapterCues() {
         const result = await api(`/api/jobs/${encodeURIComponent(job.id)}/cues`);
         const url = validMedia(result.url || job.url);
         if (!url || url !== validMedia(job.url) || (result.jobId && result.jobId !== job.id) || (result.chapterId || null) !== (job.chapterId || null)) return null;
-        const clips = new Map();
-        for (const cue of result.cues || []) {
-          if (!cue.lineId || !Number.isFinite(cue.start) || !Number.isFinite(cue.end) || cue.start < 0 || cue.end <= cue.start) continue;
-          const previous = clips.get(cue.lineId);
-          clips.set(cue.lineId, {start: Math.min(previous?.start ?? cue.start, cue.start), end: Math.max(previous?.end ?? cue.end, cue.end)});
-        }
-        return {url, clips};
+        if (result.libraryId && result.libraryId !== state.libraryId) return null;
+        return chapterTimeline(result.cues, url);
       } catch { return null; } // Older completed renders may have no timing manifest.
     })());
   }
@@ -685,6 +766,8 @@ async function loadChapterCues() {
 
 function updateLineAudio() {
   refreshLineAudio();
+  updateListenStart();
+  updateListening(true);
   // Polling may add playback controls, but must never replace a focused editor or its selection.
   $$('[data-line]').forEach(row => {
     if (!lineJob(row.dataset.line)) {
@@ -707,31 +790,101 @@ function updateLineAudio() {
   });
 }
 
-function renderLines() {
+function resetLineEditor() {
+  proof?.close();
+  history.reset();
+  linePage = 0;
+  matchingLines = [];
+  selectedLine = '';
+  clearTimeout(searchTimer);
+}
+
+function paintPager(pages) {
+  const top = $('#line-pages-top');
+  let bottom = $('#line-pages-bottom');
+  if (!bottom) {
+    bottom = document.createElement('div');
+    bottom.id = 'line-pages-bottom';
+    bottom.className = 'line-pages';
+    $('#script-lines').after(bottom);
+  }
+  for (const bar of [top, bottom]) {
+    bar.hidden = pages <= 1;
+    if (bar.hidden) continue;
+    bar.innerHTML = `<button class="button small" data-page="-1" ${linePage === 0 ? 'disabled' : ''}>上一页</button>
+      <label>第 <select aria-label="跳到台词页">${Array.from({length: pages}, (_, idx) =>
+        `<option value="${idx}" ${linePage === idx ? 'selected' : ''}>${idx + 1}</option>`).join('')}</select> / ${pages} 页</label>
+      <span>每页最多 ${pageLimit} 句</span>
+      <button class="button small" data-page="1" ${linePage + 1 === pages ? 'disabled' : ''}>下一页</button>`;
+    bar.onclick = event => {
+      const btn = event.target.closest('[data-page]');
+      if (btn && !btn.disabled) gotoLinePage(linePage + Number(btn.dataset.page));
+    };
+    bar.onchange = event => gotoLinePage(Number(event.target.value));
+  }
+}
+
+function gotoLinePage(page) {
+  followPlayback(false);
+  linePage = page;
+  selectedLine = '';
+  renderLines();
+  $('#line-pages-top').scrollIntoView({block: 'start'});
+  $('#line-pages-top select')?.focus({preventScroll: true});
+}
+
+function lockLabel(line, n) {
+  return line.storyLocked ? `解除第${n}句制本锁定` : `锁定第${n}句，防止制本覆盖`;
+}
+
+function renderLines(target = '') {
   refreshLineAudio();
   renderDialogueControls();
   const query = $('#script-search').value.trim().toLowerCase();
   const roleById = new Map(state.roles.map(role => [role.id, role]));
-  const lines = state.lines.map((line, index) => ({
-    line,
-    index
-  })).filter(({
-    line, index
-  }) => (!dialogueRole || line.role === dialogueRole) && (!query || line.text.toLowerCase().includes(query) || (line.direction || '').toLowerCase().includes(query) || (roleById.get(line.role)?.name || '').toLowerCase().includes(query) || String(index + 1) === query));
-  $('#script-lines').innerHTML = lines.length ? lines.map(({
-    line,
-    index
-  }) => {
-    const role = roleById.get(line.role),
-      job = lineJob(line.id);
+  const optionCache = new Map();
+  matchingLines = state.lines.map((line, index) => ({line, index})).filter(({line, index}) =>
+    (!dialogueRole || line.role === dialogueRole) && (!query || line.text.toLowerCase().includes(query)
+      || (line.direction || '').toLowerCase().includes(query)
+      || (roleById.get(line.role)?.name || '').toLowerCase().includes(query)
+      || feelingName(line.emotion).includes(query) || String(index + 1) === query));
+  const {page, pages, shown} = pageForLines(matchingLines, linePage, target);
+  linePage = page;
+  if (!shown.some(({line}) => line.id === selectedLine)) selectedLine = '';
+  paintPager(pages);
+  $('#script-lines').innerHTML = shown.length ? shown.map(({line, index}) => {
+    const role = roleById.get(line.role), job = lineJob(line.id), n = index + 1;
+    if (!optionCache.has(line.role)) optionCache.set(line.role, roleOptions(line.role));
     const delivery = document.documentElement.hasAttribute('data-desktop')
-      ? `<label class="delivery-picker"><span class="workbench-sr-only">第${index+1}句演绎节奏</span><select data-field="delivery" aria-label="第${index+1}句演绎节奏" title="演绎节奏只影响声音表现，不会读出选项名称">${deliveryPresets.map(([value, label]) => `<option value="${value}" ${(line.delivery || 'auto') === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>`
+      ? `<label class="delivery-picker"><span class="workbench-sr-only">第${n}句演绎节奏</span><select data-field="delivery" aria-label="第${n}句演绎节奏" title="演绎节奏只影响声音表现，不会读出选项名称">${deliveryPresets.map(([value, label]) => `<option value="${value}" ${(line.delivery || 'auto') === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>`
       : '';
-    return `<article class="script-line ${selectedLine===line.id?'selected':''}" data-line="${escapeHTML(line.id)}"><div class="line-head"><span class="line-number">${String(index+1).padStart(2,'0')}</span><label class="speaker-picker" style="--role-color:${roleColor(role)}"><select data-field="role" aria-label="第${index+1}句说话人">${roleOptions(line.role)}</select>${icon('chevron')}</label><div class="line-tools">${job?`<button class="icon-button line-listen" data-action="listen" aria-label="试听第${index+1}句上次生成音频" title="试听上次音频">${icon('headphones')}</button>`:''}<button class="icon-button line-generate" data-action="generate" aria-label="生成第${index+1}句" title="生成本句">${icon('wave')}<span>生成</span></button><button class="icon-button" data-action="delete" aria-label="删除第${index+1}句" title="删除本句">${icon('trash')}</button></div></div><textarea class="line-text" data-field="text" aria-label="第${index+1}句台词" rows="1" spellcheck="false">${escapeHTML(line.text)}</textarea><div class="line-bottom">${icon('direction')}${delivery}<textarea class="direction-input" data-field="direction" maxlength="300" rows="1" aria-label="第${index+1}句演绎指令" placeholder="演绎指令，如：压低声音，带着疑问">${escapeHTML(line.direction)}</textarea>${job?'<span class="line-audio-status">有上次音频</span>':''}</div></article>`;
+    return `<article class="script-line ${selectedLine===line.id?'selected':''}" data-line="${escapeHTML(line.id)}" data-index="${index}">
+      <div class="line-head">
+        <span class="line-number">${String(n).padStart(2,'0')}</span>
+        <label class="speaker-picker" style="--role-color:${roleColor(role)}">
+          <select data-field="role" aria-label="第${n}句说话人">${optionCache.get(line.role)}</select>${icon('chevron')}
+        </label>
+        <span class="line-mood" ${!line.emotion || line.emotion === 'auto' ? 'hidden' : ''}>${feelingName(line.emotion)} ${line.intensity ?? 55}%</span>
+        <div class="line-tools">
+          <button type="button" class="icon-button line-lock" data-action="lock" aria-pressed="${!!line.storyLocked}"
+            aria-label="${lockLabel(line,n)}" title="${lockLabel(line,n)}">${icon(line.storyLocked ? 'lock' : 'unlock')}</button>
+          ${job?`<button class="icon-button line-listen" data-action="listen" aria-label="试听第${n}句上次生成音频" title="试听上次音频">${icon('headphones')}</button>`:''}
+          <button class="icon-button line-generate" data-action="generate" aria-label="生成第${n}句" title="生成本句">${icon('wave')}<span>生成</span></button>
+          <button class="icon-button" data-action="delete" aria-label="删除第${n}句" title="删除本句">${icon('trash')}</button>
+        </div>
+      </div>
+      <textarea class="line-text" data-field="text" aria-label="第${n}句台词" rows="1" spellcheck="false" maxlength="20000">${escapeHTML(line.text)}</textarea>
+      <div class="line-bottom">${icon('direction')}${delivery}${emotionFields(line, '第' + n + '句', {compact: true})}
+        <textarea class="direction-input" data-field="direction" maxlength="300" rows="1" aria-label="第${n}句演绎指令" placeholder="演绎指令，如：压低声音，带着疑问">${escapeHTML(line.direction)}</textarea>
+        ${job?'<span class="line-audio-status">有上次音频</span>':''}
+      </div></article>`;
   }).join('') : `<div class="empty-state">${icon('script')}<p>${query || dialogueRole ? '当前筛选下没有台词。可更换说话人、修改搜索或显示全章。' : '还没有剧本。导入文本，或添加第一句。'}</p></div>`;
+  updateEditor();
+  updateListening(true);
   resizeAllLines();
   updateCounts();
 }
+
 
 function renderDialogueControls() {
   const counts = chapterRoleCounts();
@@ -752,12 +905,15 @@ function renderDialogueControls() {
   }).join('');
 }
 
-function filterDialogue(roleId, clearSearch) {
+function filterDialogue(roleId, clearSearch, target = '') {
+  followPlayback(false);
   clearTimeout(searchTimer);
+  proof?.stop();
+  linePage = 0;
   dialogueRole = roleId;
   if (roleId) selectedRole = roleId;
   if (clearSearch || !roleId) $('#script-search').value = '';
-  renderLines();
+  renderLines(target);
   renderRoles();
 }
 
@@ -778,16 +934,135 @@ function resizeText(textarea) {
   textarea.style.height = 'auto';
   textarea.style.height = `${Math.max(29,textarea.scrollHeight)}px`;
 }
+function lineElement(id) {
+  return id && $('[data-line="' + CSS.escape(id) + '"]', $('#script-lines'));
+}
+
+function updateEditor() {
+  updateListenStart();
+  const row = lineElement(selectedLine);
+  const index = row ? Number(row.dataset.index) : -1;
+  const line = state.lines[index];
+  $('#edit-current').textContent = line ? `第 ${index + 1} 句${line.storyLocked ? ' · 已锁定' : ''}` : '';
+  $('#script-split').disabled = !line || !!line.storyLocked;
+  // Don't silently join a hidden record or a different page's first line.
+  const adjacent = row && row.nextElementSibling?.dataset.index === String(index + 1);
+  $('#script-join').disabled = !line || !adjacent || !!line.storyLocked;
+  proof?.update();
+}
+
+function focusLine(id, offset = null, center = false) {
+  const row = lineElement(id);
+  if (!row) return;
+  const field = $('.line-text', row);
+  field.focus({preventScroll: true});
+  if (offset !== null) field.setSelectionRange(offset, offset);
+  row.scrollIntoView({block: center ? 'center' : 'nearest'});
+}
+
+function revealChange(id, offset) {
+  if ($('#script-search').value.trim() || (dialogueRole && state.lines.find(line => line.id === id)?.role !== dialogueRole)) {
+    $('#script-search').value = '';
+    dialogueRole = '';
+  }
+  selectedLine = id;
+  clearTimeout(searchTimer);
+  change();
+  renderLines(id);
+  renderRoles();
+  focusLine(id, offset);
+}
+
+function performEdit(action) {
+  const row = lineElement(selectedLine);
+  if (!row) return toast('请先选中一句台词。');
+  const index = Number(row.dataset.index);
+  const line = state.lines[index];
+  if (!line || line.id !== selectedLine) return;
+  try {
+    if (action === 'split') {
+      const field = $('.line-text', row);
+      if (field.selectionStart !== field.selectionEnd) throw new Error('请单击拆分位置，不用选中文字。');
+      const parts = splitLine(line, field.selectionStart, uid('line'));
+      history.remember(index, [line], parts);
+      state.lines.splice(index, 1, ...parts);
+      revealChange(parts[1].id, 0);
+    } else if (action === 'join') {
+      if (row.nextElementSibling?.dataset.index !== String(index + 1)) {
+        throw new Error('下一句不在当前列表中，请先显示相邻两句。');
+      }
+      const merged = joinLines(line, state.lines[index + 1]);
+      history.remember(index, [line, state.lines[index + 1]], [merged]);
+      state.lines.splice(index, 2, merged);
+      revealChange(merged.id, line.text.length);
+    }
+  } catch (error) {
+    toast(error.message);
+    $('.line-text', row).focus({preventScroll: true});
+  }
+}
+
+function moveHistory(forward) {
+  const target = history.step(state.lines, forward);
+  if (!target) return;
+  revealChange(target.id);
+  toast(forward ? '已重做台词编辑' : '已撤销台词编辑');
+}
+
+$('#script-split').onclick = () => performEdit('split');
+$('#script-join').onclick = () => performEdit('join');
+$('#script-undo').onclick = () => moveHistory(false);
+$('#script-redo').onclick = () => moveHistory(true);
+document.addEventListener('keydown', event => {
+  if (currentView !== 'script' || switchingChapter || event.defaultPrevented || event.isComposing ||
+      document.querySelector('dialog[open]') || $('#workspace').inert) return;
+  const inRows = event.target.closest('#script-lines');
+  const plainTarget = !event.target.closest('input,textarea,select,[contenteditable="true"]');
+  if (event.altKey && inRows && ['ArrowUp','ArrowDown'].includes(event.key) && event.target.matches('.line-text')) {
+    const idx = matchingLines.findIndex(({line}) => line.id === selectedLine);
+    const next = matchingLines[idx + (event.key === 'ArrowUp' ? -1 : 1)]?.line;
+    if (idx < 0 || !next) return;
+    event.preventDefault();
+    if (!lineElement(next.id)) renderLines(next.id);
+    focusLine(next.id, 0);
+    return;
+  }
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+  const key = event.key.toLowerCase();
+  if (inRows && key === 'enter' && event.target.matches('.line-text')) {
+    event.preventDefault();
+    performEdit(event.shiftKey ? 'join' : 'split');
+  } else if ((key === 'z' || key === 'y') && (inRows || plainTarget)) {
+    const redo = key === 'y' || event.shiftKey;
+    // A native textarea undo may refer to a previous load or a different
+    // chapter. Keep it out of the unified, line-scoped undo stack.
+    event.preventDefault();
+    moveHistory(redo);
+  }
+});
+
 let searchTimer;
 $('#script-search').oninput = () => {
+  followPlayback(false);
   clearTimeout(searchTimer);
+  proof?.stop();
+  linePage = 0;
   searchTimer = setTimeout(renderLines, 100);
 };
 $('#script-lines').addEventListener('focusin', event => {
   const row = event.target.closest('[data-line]');
   if (row) {
+    if (activeAudioKind === 'preview') followPlayback(false);
+    const former = $('.script-line.selected');
     selectedLine = row.dataset.line;
-    $$('.script-line').forEach(el => el.classList.toggle('selected', el === row));
+    if (former !== row) {
+      former?.classList.remove('selected');
+      row.classList.add('selected');
+      if (document.documentElement.dataset.density === 'compact') {
+        resizeText($('.direction-input', row));
+      }
+    }
+    updateEditor();
     window.dispatchEvent(new Event('airead:line-selected'));
   }
 });
@@ -795,9 +1070,21 @@ $('#script-lines').addEventListener('input', event => {
   const row = event.target.closest('[data-line]'),
     field = event.target.dataset.field;
   if (!row || !field) return;
-  const line = state.lines.find(l => l.id === row.dataset.line);
-  line[field] = event.target.value;
-  if (field === 'text' || field === 'direction') resizeText(event.target);
+  const index = Number(row.dataset.index);
+  const line = state.lines[index];
+  if (!line || line.id !== row.dataset.line) return;
+  const before = {...line};
+  if (field === 'emotion' || field === 'intensity') {
+    setEmotion(line, field, event.target);
+    const mood = $('.line-mood', row);
+    mood.hidden = !line.emotion;
+    mood.textContent = feelingName(line.emotion) + ' ' + (line.intensity ?? 55) + '%';
+    if (field === 'emotion') resizeText($('.direction-input', row));
+  } else {
+    line[field] = event.target.value;
+    if (field === 'text' || field === 'direction') resizeText(event.target);
+  }
+  history.remember(index, [before], [line], ['text','direction','intensity'].includes(field) ? field : '');
   change();
   if (field === 'role') {
     const filtered = dialogueRole || $('#script-search').value.trim();
@@ -816,11 +1103,33 @@ $('#script-lines').addEventListener('input', event => {
 $('#script-lines').addEventListener('click', async event => {
   const button = event.target.closest('[data-action]'),
     row = event.target.closest('[data-line]');
+  if (row && !button && !event.target.closest('input, textarea, select, label, button')) {
+    $('.line-text', row)?.focus({preventScroll: true});
+  }
   if (!button || !row) return;
   const id = row.dataset.line;
+  const index = Number(row.dataset.index);
+  const line = state.lines[index];
+  if (!line || line.id !== id) return;
+  if (button.dataset.action === 'lock') {
+    const before = {...line};
+    if (line.storyLocked) delete line.storyLocked;
+    else line.storyLocked = true;
+    history.remember(index, [before], [line]);
+    button.title = lockLabel(line, index + 1);
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-pressed', String(!!line.storyLocked));
+    button.innerHTML = icon(line.storyLocked ? 'lock' : 'unlock');
+    change();
+    updateEditor();
+    toast(line.storyLocked ? '已锁定，制本建议不会覆盖本句。仍可手动编辑。' : '已解除制本锁定');
+  }
   if (button.dataset.action === 'delete') {
-    if (!await ask('删除这句剧本？', '该句会从当前剧本移除，已生成的记录仍会保留。', '删除这句')) return;
-    state.lines = state.lines.filter(line => line.id !== id);
+    const message = line.storyLocked ? '这句台词已锁定。确认后会从剧本移除，已生成的记录仍会保留。' :
+      '该句会从当前剧本移除，已生成的记录仍会保留。';
+    if (!await ask('删除这句剧本？', message, '删除这句') || state.lines[index] !== line) return;
+    history.remember(index, [line], []);
+    state.lines.splice(index, 1);
     change();
     renderLines();
     renderRoles();
@@ -834,26 +1143,26 @@ $('#script-lines').addEventListener('click', async event => {
 
 function addLine() {
   if (!state.roles.length) addRole(false);
-  const id = uid('line');
-  state.lines.push({
-    id,
-    role: dialogueRole || selectedRole || state.roles[0].id,
-    text: '',
-    direction: '',
-    delivery: 'auto'
-  });
-  change();
-  $('#script-search').value = '';
-  renderLines();
-  renderRoles();
-  const row = $(`[data-line="${CSS.escape(id)}"]`);
-  $('.line-text', row).focus();
-  row.scrollIntoView({
-    block: 'center',
-    behavior: 'smooth'
-  });
+  const line = {id: uid('line'), role: dialogueRole || selectedRole || state.roles[0].id,
+    text: '', direction: '', delivery: 'auto'};
+  history.remember(state.lines.length, [], [line]);
+  state.lines.push(line);
+  revealChange(line.id, 0);
 }
 $('#add-line').onclick = addLine;
+const display = installDisplay({icon, onLayout: resizeAllLines});
+proof = installProof({
+  icon,
+  context: () => ({entries: matchingLines, selectedId: selectedLine, bookId: getLoadedBookId()}),
+  showLine: (id, follow) => {
+    if (follow && !lineElement(id)) renderLines(id);
+    const element = lineElement(id);
+    if (follow && element) element.scrollIntoView({block: 'nearest', behavior: 'instant'});
+    return element;
+  },
+  pausePlayback: () => $$('audio,video').forEach(player => player.pause())
+});
+
 
 function renderRoles() {
   const counts = chapterRoleCounts();
@@ -868,7 +1177,8 @@ function renderRoles() {
     $('#role-editor').innerHTML = '<div class="empty-state compact">本章还没有分配台词。添加剧本并指定说话人后，这里会显示对应声线。</div>';
     return;
   }
-  $('#role-editor').innerHTML = `<div class="role-form"><div class="role-intro"><div class="role-avatar" style="color:${roleColor(role)}">${escapeHTML(role.name.slice(0,1))}</div><div><strong>${escapeHTML(role.name)}</strong><span>本章 ${counts.get(role.id) || 0} 句台词</span></div></div><div class="two-fields"><label class="field">角色名称<input data-role-field="name" value="${escapeHTML(role.name)}" maxlength="40"></label><label class="field">性别<select data-role-field="gender">${['男','女','中性'].map(gender=>`<option ${gender===role.gender?'selected':''}>${gender}</option>`).join('')}</select></label></div><label class="field">音色特征<input data-role-field="voice" maxlength="300" value="${escapeHTML(role.voice)}" placeholder="如：成年男中音，沉稳、温暖"></label><label class="field">角色人设<textarea data-role-field="traits" maxlength="300" rows="2" placeholder="描述年龄、性格和常态情绪">${escapeHTML(role.traits)}</textarea></label><div class="form-section-title">声线与演绎</div><label class="field">固定随机种子<input type="number" data-role-field="seed" min="0" max="2147483647" step="1" value="${Number(role.seed)||0}"></label><p class="help-text">音色和人设用于制作角色参考音，固定随机种子可提高同角色的一致性。</p><div class="form-section-title">后期混音</div>${rangeField('speed','语速',role.speed??1,.65,1.6,.01,'×','0.65×','1.60×')}${rangeField('gain','音量',role.gain??0,-18,12,.1,' dB','−18 dB','+12 dB')}${rangeField('pause','句尾停顿',role.pause??250,0,2500,5,' ms','0 ms','2500 ms')}<div class="role-help">${icon('info')}<span>混音在合成后处理，不改变人物演绎。语速与停顿会影响成品时长。</span></div><button class="role-remove" id="remove-role">删除角色</button></div>`;
+  $('#role-editor').innerHTML = roleForm(role, counts.get(role.id) || 0, {icon, escapeHTML, roleColor, rangeField});
+  connectAliases($('#role-editor'), role, state.roles, {icon, escapeHTML, onEdit: change});
   $('#remove-role').onclick = () => removeRole(role.id);
   const sample = validMedia(state.roleSamples?.[role.id]);
   if (sample) {
@@ -910,6 +1220,14 @@ function voiceReviewError(message = '') {
   $('#voice-review-error').hidden = !message;
 }
 
+const voiceTrials = document.documentElement.hasAttribute('data-desktop') ? installVoiceTrials({
+  context: () => ({roles: voiceReviewRoles(), lines: state.lines, review: state.voiceReview,
+    rev: state.rev, selectedLine, generation: pendingVoiceGeneration, lastModel: chapterPlayback()?.model, jobs,
+    blocked: voiceReviewBusy || !voiceReviewScope?.loaded || dirty}),
+  api, validMedia, icon, error: voiceReviewError,
+  refresh: async () => {await refreshJobs(); schedulePoll();}
+}) : null;
+
 function renderVoiceReview() {
   const dialog = $('#voice-review-dialog');
   if (!dialog.open || !currentVoiceReview()) return;
@@ -918,7 +1236,8 @@ function renderVoiceReview() {
   const blocked = voiceReviewBusy || !voiceReviewScope.loaded;
   const preparing = jobs.some(job => job.id === voiceReviewScope.jobId && jobActive(job));
   const scopeLabel = pendingVoiceGeneration?.kind === 'line' ? '本句角色' : !pendingVoiceGeneration && voiceReviewScope.roleIds ? '所选角色' : '本章角色';
-  $('#voice-review-summary').textContent = `${state.title} · ${state.chapter} · ${scopeLabel} ${roles.length} 位 · ${pending.length ? `${pending.length} 位待确认` : '已全部确认'}${preparing ? ' · 正在准备样音…' : ''}`;
+  const reviewTitle = state.title.endsWith(state.chapter) ? state.title : [state.title, state.chapter].filter(Boolean).join(' · ');
+  $('#voice-review-summary').textContent = `${reviewTitle} · ${scopeLabel} ${roles.length} 位 · ${pending.length ? `${pending.length} 位待确认` : '已全部确认'}${preparing ? ' · 正在准备样音…' : ''}`;
   const roleCard = role => {
     const sample = validMedia(role.sampleUrl);
     const confirmed = role.status === 'confirmed';
@@ -941,10 +1260,14 @@ function renderVoiceReview() {
     // Keep an in-progress sample playing while queued jobs are being polled.
     const playing = $$('audio', dialog).some(player => !player.paused);
     if (!playing || blocked || !pending.length) {
+      const expanded = $('.voice-review-confirmed', dialog)?.open;
+      $$('audio', dialog).forEach(player => player.pause());
       $('#voice-review-list').innerHTML = markup;
+      if (expanded && $('.voice-review-confirmed', dialog)) $('.voice-review-confirmed', dialog).open = true;
       voiceReviewMarkup = markup;
     }
   }
+  voiceTrials?.render();
   const missing = roles.some(role => role.status === 'missing');
   $('#voice-review-prepare').hidden = !missing;
   $('#voice-review-prepare').disabled = blocked || preparing;
@@ -966,6 +1289,9 @@ async function openVoiceReview({roleIds = null, generation = null, onComplete = 
   voiceReviewMarkup = '';
   voiceReviewError();
   const dialog = $('#voice-review-dialog');
+  audio.pause();
+  proof?.stop();
+  voiceTrials?.open(voiceReviewScope);
   if (!dialog.open) dialog.showModal();
   renderVoiceReview();
   const scope = voiceReviewScope;
@@ -1061,15 +1387,17 @@ $('#voice-review-continue').onclick = async () => {
   if (pending.some(role => role.status !== 'ready')) return;
   if (pending.length && !await confirmVoiceReview(pending)) return;
   const generation = pendingVoiceGeneration;
+  const generationModel = voiceTrials?.generationModel();
   const onComplete = voiceReviewScope?.onComplete;
   $('#voice-review-dialog').close();
-  if (generation) generate(generation.kind, generation.lineId);
+  if (generation) generate(generation.kind, generation.lineId, null, generationModel);
   else if (onComplete) {
     try { await onComplete(); }
     catch (error) { notice(`无法继续配音：${error.message}`, '', null, true); }
   }
 };
 $('#voice-review-dialog').addEventListener('close', () => {
+  voiceTrials?.close();
   $$('#voice-review-list audio').forEach(player => player.pause());
   pendingVoiceGeneration = null;
   voiceReviewScope = null;
@@ -1142,6 +1470,8 @@ $('#book-role-dialog').addEventListener('close', () => {
 });
 
 function addRole(open = true) {
+  $('#cast-query').value = '';
+  $('#cast-filter').value = 'all';
   const id = uid('role');
   state.roles.push({
     id,
@@ -1164,6 +1494,7 @@ function addRole(open = true) {
 }
 $('#add-role').onclick = () => addRole();
 $('#add-role-page').onclick = () => addRole();
+$('#cast-arcs').onclick = () => story.openArcs();
 async function removeRole(id) {
   if (state.roles.length === 1) {
     toast('至少保留一位角色。');
@@ -1172,6 +1503,7 @@ async function removeRole(id) {
   const count = state.lines.filter(line => line.role === id).length;
   const replacement = state.roles.find(role => role.id !== id);
   if (!await ask('删除这个角色？', `${count?`${count} 句台词将改由「${replacement.name}」演绎。`:'当前没有台词使用该角色。'}角色设置会被移除。`, '删除角色')) return;
+  history.reset();
   state.lines.forEach(line => {
     if (line.role === id) line.role = replacement.id;
   });
@@ -1186,8 +1518,54 @@ async function removeRole(id) {
 
 function renderRoleCards() {
   const counts = chapterRoleCounts();
-  $('#roles-grid').innerHTML = state.roles.map(role => `<article class="role-card"><div class="role-intro"><div class="role-avatar" style="color:${roleColor(role)}">${escapeHTML(role.name.slice(0,1))}</div><div><strong>${escapeHTML(role.name)}</strong><span>${role.gender ? escapeHTML(role.gender) + ' · ' : ''}本章 ${counts.get(role.id) || 0} 句台词</span></div></div><p>${escapeHTML(role.voice)}${role.traits?`<br>${escapeHTML(role.traits)}`:''}</p><div class="role-stats"><span>${Number(role.speed??1).toFixed(2)}× 语速</span><span>${Number(role.gain??0)} dB</span><span>${Number(role.pause??250)} ms 停顿</span></div><div class="role-card-actions"><button class="button" data-show-dialogue="${escapeHTML(role.id)}" ${counts.has(role.id) ? '' : 'disabled'}>查看台词 ${icon('script')}</button><button class="button subtle" data-edit-role="${escapeHTML(role.id)}">编辑声线 ${icon('chevron')}</button></div></article>`).join('') || '<div class="empty-state">还没有角色。点击「新增角色」开始。</div>';
+  const approvals = new Map((state.voiceReview?.roles || []).map(row => [row.roleId, row.status]));
+  const query = $('#cast-query').value.trim();
+  const mode = $('#cast-filter').value;
+  const roles = filterRoles(state.roles, query).filter(role => {
+    if (mode === 'speaking') return counts.has(role.id);
+    if (mode === 'other') return !counts.has(role.id);
+    if (mode === 'pending') return approvals.has(role.id) && approvals.get(role.id) !== 'confirmed';
+    return true;
+  });
+  $('#cast-filter option[value="pending"]').disabled = !state.voiceReview;
+  $('#cast-clear').hidden = !query && mode === 'all';
+  $('#cast-filter-count').textContent = `显示 ${roles.length} / ${state.roles.length} 位`;
+  const narrator = state.roles.find(r => r.name === '旁白') || state.roles.find(r => r.id === 'narrator') || state.roles[0];
+  $('#roles-grid').innerHTML = roles.map(role => {
+    const hasLines = counts.has(role.id);
+    const aliases = (role.aliases || []).map(alias => `<span>${escapeHTML(alias)}</span>`).join('');
+    const status = approvals.get(role.id);
+    const review = !status ? '' : dirty ? '保存后核对' : status === 'confirmed' ? '已确认' : '待确认';
+    return `<article class="role-card">
+      <div class="role-intro">
+        <div class="role-avatar" style="color:${roleColor(role)}">${escapeHTML(Array.from(role.name)[0])}</div>
+        <div><strong>${escapeHTML(role.name)}</strong>
+        <span>${role.gender ? escapeHTML(role.gender) + ' · ' : ''}本章 ${counts.get(role.id) || 0} 句台词</span></div>
+        ${review ? `<span class="cast-review" data-ready="${status === 'confirmed' && !dirty}">${review}</span>` : ''}
+      </div>
+      ${aliases ? `<div class="cast-aliases" aria-label="制本别名">${aliases}</div>` : ''}
+      <p>${escapeHTML(role.voice)}${role.traits?`<br>${escapeHTML(role.traits)}`:''}</p>
+      <div class="role-stats"><span>${Number(role.speed??1).toFixed(2)}× 语速</span>
+        <span>${Number(role.gain??0)} dB</span><span>${Number(role.pause??250)} ms 停顿</span></div>
+      <div class="role-card-actions">
+        <button class="button" data-show-dialogue="${escapeHTML(role.id)}" ${hasLines ? '' : 'disabled'}>查看台词 ${icon('script')}</button>
+        ${role.id === narrator?.id ? '' : `<button class="button" data-arc-role="${escapeHTML(role.id)}"
+          aria-haspopup="dialog" aria-label="${escapeHTML(role.name)}的人物设定">人物设定</button>`}
+        <button class="button subtle" data-edit-role="${escapeHTML(role.id)}">编辑声线 ${icon('chevron')}</button>
+        ${document.documentElement.hasAttribute('data-desktop') ?
+          `<button class="button small" data-cast-voice="${escapeHTML(role.id)}" aria-label="试配${escapeHTML(role.name)}的声线">${icon('headphones')}换声</button>` : ''}
+      </div></article>`;
+  }).join('') || `<div class="empty-state">${state.roles.length ? '没有匹配的角色。请更换关键词或清除筛选。' : '还没有角色。点击「新增角色」开始。'}</div>`;
 }
+$('#cast-query').oninput = renderRoleCards;
+$('#cast-filter').onchange = renderRoleCards;
+$('#cast-clear').onclick = () => {
+  $('#cast-query').value = '';
+  $('#cast-filter').value = 'all';
+  renderRoleCards();
+  $('#cast-query').focus({preventScroll: true});
+};
+
 function showRoleDialogue(roleId) {
   if (currentView !== 'script') setView('script');
   filterDialogue(roleId, true);
@@ -1196,6 +1574,8 @@ function showRoleDialogue(roleId) {
 }
 
 $('#roles-grid').onclick = event => {
+  const arc = event.target.closest('[data-arc-role]');
+  if (arc) return story.openArcs(arc.dataset.arcRole);
   const dialogue = event.target.closest('[data-show-dialogue]');
   if (dialogue) return showRoleDialogue(dialogue.dataset.showDialogue);
   const button = event.target.closest('[data-edit-role]');
@@ -1214,6 +1594,7 @@ function renderModels() {
   }];
   $('#model-select').innerHTML = models.map(model => `<option value="${escapeHTML(model.id)}" ${model.id===state.model?'selected':''} ${!model.available?'disabled':''}>${escapeHTML(model.label)}${!model.available?' · 未就绪':''}</option>`).join('');
   $('#footer-model').textContent = `${models.find(model => model.id === state.model)?.label || state.model.toUpperCase()} · CPU 工作台`;
+  $('#delivery-note').textContent = performanceGuide(state.model) + '，不会朗读选项名称。';
   const cloneHelp = '复用角色参考音，演绎词调整语速、停顿和已有表演参考。';
   $('#model-help').textContent = state.model === 'qwen3'
     ? '已设计的角色使用 Qwen3，其余角色沿用已有声线。演绎词调整节奏、停顿和已有参考口吻。'
@@ -1240,20 +1621,135 @@ function formatTime(seconds) {
   return `${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`;
 }
 
+function chapterMapping() {
+  const job = chapterPlayback();
+  const map = job && chapterCues.get(job.id);
+  return map?.url === previewSource ? map : null;
+}
+
+function updateListenStart() {
+  const button = $('#listen-from-line');
+  const map = chapterMapping();
+  const clip = map?.clips.get(selectedLine);
+  button.hidden = !previewSource;
+  button.disabled = !clip || switchingChapter;
+  const reason = !map ? '本章暂无可用的分句时间表' : !selectedLine ? '先选择一句台词' :
+    !clip ? '上次生成的整章里没有这句' : '从 ' + formatTime(clip.start) + ' 连续播放整章成品';
+  button.title = reason;
+  button.setAttribute('aria-description', reason);
+}
+
+let followingChapter = false, playingLineId = '';
+function followPlayback(enabled) {
+  followingChapter = enabled;
+  $('#listening-follow').setAttribute('aria-pressed', String(enabled));
+}
+
+function locatePlayingLine(explicit = false) {
+  if (!playingLineId || currentView !== 'script') return;
+  let row = lineElement(playingLineId);
+  if (!row) {
+    if (!state.lines.some(line => line.id === playingLineId)) return;
+    if (!matchingLines.some(({line}) => line.id === playingLineId)) {
+      // A filter changes the list, never the chapter audio. Only an explicit
+      // locate action should clear the search or speaker selected by the user.
+      if (!explicit) return;
+      clearTimeout(searchTimer);
+      $('#script-search').value = '';
+      dialogueRole = '';
+    }
+    renderLines(playingLineId);
+    row = lineElement(playingLineId);
+  }
+  if (!row) return;
+  const bounds = row.getBoundingClientRect();
+  const visibleTop = Math.max($('.editor-toolbar').getBoundingClientRect().bottom,
+    $('#proof-panel').getBoundingClientRect().bottom);
+  if (explicit || bounds.top < visibleTop + 6 || bounds.bottom > window.innerHeight - 14) {
+    row.scrollIntoView({block: bounds.height > window.innerHeight - visibleTop ? 'start' : 'center', behavior: 'instant'});
+  }
+}
+
+function updateListening(repaint = false) {
+  const map = activeAudioKind === 'preview' && !audio.ended && !audio.error && chapterMapping();
+  const panel = $('#chapter-listening');
+  panel.hidden = !map;
+  const id = map ? playingLine(map.timeline, audio.currentTime) : '';
+  const moved = id !== playingLineId;
+  if (moved || repaint) {
+    const old = lineElement(playingLineId);
+    if (old) {
+      old.classList.remove('chapter-current');
+      old.removeAttribute('aria-current');
+      const tag = $('.line-audio-status', old);
+      if (tag) tag.textContent = '有上次音频';
+    }
+    playingLineId = id;
+    const row = lineElement(id);
+    if (row) {
+      row.classList.add('chapter-current');
+      row.setAttribute('aria-current', 'true');
+    }
+    const index = id ? state.lines.findIndex(line => line.id === id) : -1;
+    const line = state.lines[index];
+    const role = line && state.roles.find(role => role.id === line.role);
+    $('#listening-line').textContent = line ? '第 ' + (index + 1) + ' 句' + (role ? ' · ' + role.name : '') : '整章连听';
+    $('#listening-locate').disabled = !line;
+    $('#listening-text').textContent = line ? line.text : '此处没有对应台词';
+    if (moved && followingChapter && !audio.paused && line) locatePlayingLine();
+  }
+  if (!map) return;
+  const tag = $('.chapter-current .line-audio-status');
+  if (tag) tag.textContent = audio.paused ? '连听暂停' : '正在连听';
+  const toggle = $('#listening-toggle');
+  toggle.innerHTML = icon(audio.paused ? 'play' : 'pause');
+  toggle.setAttribute('aria-label', audio.paused ? '继续连听' : '暂停连听');
+  $('#listening-time').textContent = formatTime(audio.currentTime) + ' / ' + formatTime(state.preview.duration);
+  panel.classList.toggle('older-audio', previewChanged() || state.preview.stale === null);
+}
+
+$('#listen-from-line').onclick = () => {
+  const map = chapterMapping();
+  const clip = map?.clips.get(selectedLine);
+  if (!clip || switchingChapter) return;
+  followPlayback(true);
+  playAudio(map.url, 'preview', null, clip.start);
+};
+$('#listening-toggle').onclick = () => $('#preview-play').click();
+$('#listening-follow').onclick = () => {
+  followPlayback(!followingChapter);
+  if (followingChapter) locatePlayingLine();
+};
+$('#listening-locate').onclick = () => locatePlayingLine(true);
+$('#listening-stop').onclick = () => {
+  audio.pause();
+  activeAudioKind = '';
+  activeAudioClip = null;
+  followPlayback(false);
+  updateAudioUI();
+  $('#listen-from-line').focus({preventScroll: true});
+};
+
+function previewChanged() {
+  const preview = state.preview;
+  return dirty || (preview && ('stale' in preview ? preview.stale === true
+    : preview.rev !== undefined && preview.rev !== state.rev));
+}
+
 function renderPreview() {
   const preview = state.preview,
     url = preview?.url ? validMedia(preview.url) : null;
   $('#listen-title').textContent = preview?.title || state.chapter;
-  const stale = url && (dirty || ('stale' in preview ? preview.stale === true : preview.rev !== undefined && preview.rev !== state.rev));
+  const stale = url && previewChanged();
   const unverified = url && !stale && preview.stale === null;
   $('#preview-state').textContent = url ? (stale ? '上次版本' : unverified ? '版本待核对' : '可试听') : '尚未生成';
-  $('#preview-caption').textContent = url ? (stale ? '剧本或设置已有修改，此处保留上次生成的音频。' : unverified ? '保留的音频可回听，生成时的书稿版本暂无法核对。' : '可回听和下载本章成品。') : '生成本章后可回听和下载。';
+  $('#preview-caption').textContent = url ? (stale ? '剧本或设置已有修改，此处保留上次生成的音频。' : unverified ? '保留的音频可回听，生成时的书稿版本暂无法核对。' : '选中台词后，可从该句连听到章末。') : '生成本章后可回听和下载。';
   $('#preview-play').disabled = !url;
   $('#audio-seek').disabled = !url;
   $('#preview-download').hidden = !url;
   if (url) $('#preview-download').href = url;
   else $('#preview-download').removeAttribute('href');
-  $('#preview-download').download = `${state.title}_${state.chapter}.mp3`;
+  $('#preview-download').download = chapterPlayback()?.downloadName || `${state.title}_${state.chapter}.mp3`;
   if (previewSource !== url) {
     previewSource = url || '';
     if (activeAudioKind === 'preview') {
@@ -1263,8 +1759,8 @@ function renderPreview() {
     }
     $('#audio-seek').value = 0;
   }
+  updateListenStart();
   updateAudioUI();
-  drawWave();
 }
 
 function drawWave() {
@@ -1312,23 +1808,27 @@ function updateAudioUI() {
     duration = activeAudioKind === 'preview' && Number.isFinite(audio.duration) ? audio.duration : state.preview?.duration || 0;
   $('#audio-time').textContent = `${formatTime(current)} / ${formatTime(duration)}`;
   $('#audio-seek').value = duration ? current / duration * 1000 : 0;
+  updateListening();
   drawWave();
 }
-async function playAudio(url, kind, clip = null) {
+async function playAudio(url, kind, clip = null, startAt = null) {
+  proof?.stop();
   const safe = validMedia(url);
   if (!safe) {
     toast('音频地址无效，必须使用当前工作室的音频。');
     return;
   }
   const sameClip = (activeAudioClip?.start ?? null) === (clip?.start ?? null) && (activeAudioClip?.end ?? null) === (clip?.end ?? null);
-  if (audio.src === safe && !audio.paused && sameClip) {
+  if (startAt === null && audio.src === safe && activeAudioKind === kind && !audio.paused && sameClip) {
     audio.pause();
     return;
   }
   if (audio.src !== safe) audio.src = safe;
   else if (!clip && activeAudioKind !== kind) audio.currentTime = 0;
   activeAudioClip = clip || null;
-  if (clip) audio.currentTime = clip.start;
+  if (kind !== 'preview') followPlayback(false);
+  if (startAt !== null) audio.currentTime = startAt;
+  else if (clip) audio.currentTime = clip.start;
   activeAudioKind = kind;
   try {
     await audio.play();
@@ -1347,7 +1847,7 @@ $('#audio-seek').oninput = event => {
   if (Number.isFinite(audio.duration)) audio.currentTime = Number(event.target.value) / 1000 * audio.duration;
   updateAudioUI();
 };
-['play', 'pause', 'timeupdate', 'loadedmetadata', 'ended'].forEach(name => audio.addEventListener(name, updateAudioUI));
+['play', 'pause', 'timeupdate', 'seeked', 'loadedmetadata', 'ended', 'error'].forEach(name => audio.addEventListener(name, updateAudioUI));
 audio.addEventListener('timeupdate', () => {
   if (activeAudioClip && audio.currentTime >= activeAudioClip.end) {
     audio.pause();
@@ -1360,8 +1860,12 @@ new ResizeObserver(() => {
   resizeAllLines();
 }).observe($('#workspace'));
 
-async function generate(kind, lineId, button) {
+async function generate(kind, lineId, button, generationModel = null) {
   if (operation || switchingChapter) return;
+  if (!generationModel && $('#model-select').selectedOptions[0]?.disabled && $('#desktop-models-open')) {
+    $('#desktop-models-open').click();
+    return;
+  }
   if (kind === 'line' && !state.lines.find(line => line.id === lineId)?.text.trim()) {
     toast('请先填写这句台词。');
     return;
@@ -1402,6 +1906,7 @@ async function generate(kind, lineId, button) {
         ...(lineId ? {
           lineId
         } : {}),
+        ...(generationModel ? {generationModel} : {}),
         rev
       })
     });
@@ -1453,6 +1958,15 @@ function formatJobMetrics(job) {
   return parts.join(' · ');
 }
 
+function jobTitle(job) {
+  if (job.voiceAudition) return '声线试读';
+  const sample = job.storySample;
+  if (!sample) return {chapter: '整章配音', line: '单句配音', voices: '准备声线'}[job.kind] || '配音任务';
+  const borrowed = sample.borrowed ? ' · 借用' + sample.voice : '';
+  const emotion = feelingName(sample.emotion) + (sample.emotion && sample.emotion !== 'auto' ? ' ' + sample.intensity + '%' : '');
+  return '演绎试听 · 第 ' + sample.n + ' 句 · ' + sample.speaker + borrowed + ' · ' + emotion;
+}
+
 function renderJobs() {
   $('#nav-job-count').textContent = jobs.length;
   $('#jobs-book-label').textContent = `${state.title} · ${jobs.length} 条任务记录`;
@@ -1469,7 +1983,7 @@ function renderJobs() {
       total = Number(job.total) || 1,
       progress = Math.min(100, Math.max(0, Number(job.progress) / total * 100 || 0)),
       url = validMedia(job.url);
-    return `<article class="job-card"><div class="job-symbol">${icon(job.kind==='line'?'wave':'book')}</div><div class="job-main"><strong>${escapeHTML([job.chapter, {chapter: '整章配音', line: '单句配音', voices: '准备声线'}[job.kind] || '配音任务'].filter(Boolean).join(' · '))}</strong><p>${job.label ? `${escapeHTML(job.label)} · ` : ''}${escapeHTML(job.createdAt?new Date(job.createdAt).toLocaleString('zh-CN'): '刚刚创建')}${job.model?` · ${escapeHTML(job.model.toUpperCase())}`:''}${job.duration?` · 音频 ${formatTime(job.duration)}`:''}</p>${formatJobMetrics(job)?`<p class="job-measurements">${escapeHTML(formatJobMetrics(job))}</p>`:''}${job.error?`<p class="form-error">${escapeHTML(typeof job.error==='string'?job.error:job.error.message||'生成失败')}</p>`:''}${jobActive(job)?`<div class="job-progress" role="progressbar" aria-label="生成进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(progress)}"><span style="width:${progress}%"></span></div>`:''}</div><span class="job-status ${job.status==='failed'?'failed':''}">${escapeHTML(status)}${jobActive(job)?` ${Number(job.progress)||0}/${total}`:''}</span>${url?`<div class="job-actions"><button class="icon-button" data-play-job="${escapeHTML(job.id)}" aria-label="试听${escapeHTML(job.label||'生成音频')}" title="试听">${icon('play')}</button><a class="icon-button" href="${escapeHTML(url)}" download aria-label="下载${escapeHTML(job.label||'生成音频')}" title="下载">${icon('download')}</a></div>`:''}</article>`;
+    return `<article class="job-card"><div class="job-symbol">${icon(job.kind==='line'?'wave':'book')}</div><div class="job-main"><strong>${escapeHTML([job.chapter, jobTitle(job)].filter(Boolean).join(' · '))}</strong><p>${job.label ? `${escapeHTML(job.label)} · ` : ''}${escapeHTML(job.createdAt?new Date(job.createdAt).toLocaleString('zh-CN'): '刚刚创建')}${job.model?` · ${escapeHTML((job.storySample?.model || job.model).toUpperCase())}`:''}${job.duration?` · 音频 ${formatTime(job.duration)}`:''}</p>${formatJobMetrics(job)?`<p class="job-measurements">${escapeHTML(formatJobMetrics(job))}</p>`:''}${job.outputError?`<p class="form-error">${escapeHTML(job.outputError)}</p>`:job.outputName?`<p class="job-measurements">已保存成品 · ${escapeHTML(job.outputName)}</p>`:''}${job.error?`<p class="form-error">${escapeHTML(typeof job.error==='string'?job.error:job.error.message||'生成失败')}</p>`:''}${jobActive(job)?`<div class="job-progress" role="progressbar" aria-label="生成进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(progress)}"><span style="width:${progress}%"></span></div>`:''}</div><span class="job-status ${job.status==='failed'?'failed':''}">${escapeHTML(status)}${jobActive(job)?` ${Number(job.progress)||0}/${total}`:''}</span>${url?`<div class="job-actions"><button class="icon-button" data-play-job="${escapeHTML(job.id)}" aria-label="试听${escapeHTML(job.storySample ? jobTitle(job) : job.label||'生成音频')}" title="试听">${icon('play')}</button><a class="icon-button" href="${escapeHTML(url)}" download="${escapeHTML(job.downloadName || state.title + ' - ' + jobTitle(job) + '.mp3')}" aria-label="下载${escapeHTML(job.storySample ? jobTitle(job) : job.label||'生成音频')}" title="下载">${icon('download')}</a></div>`:''}</article>`;
   }).join('') : `<div class="empty-state">${icon('headphones')}<p>还没有生成记录。先从一句台词开始试听。</p></div>`;
 }
 $('#jobs-list').onclick = event => {
@@ -1495,6 +2009,8 @@ async function refreshJobs(forceLibrary = false) {
     const versionChanged = remote.rev !== serverRevision;
     serverRevision = remote.rev;
     if (jobsChanged) {
+      const outputFailure = nextJobs.find(job => job.outputError && !jobs.some(old => old.id === job.id && old.outputError));
+      if (outputFailure) notice(outputFailure.outputError, '', null, true);
       jobs = nextJobs;
       renderJobs();
     }
@@ -1627,6 +2143,7 @@ $('#import-apply').onclick = async () => {
     lines,
     unassignedQuotes
   } = parseScriptText(text, state.roles, () => uid('line'));
+  resetLineEditor();
   state.lines = replace ? lines : [...state.lines, ...lines];
   dialogueRole = '';
   $('#script-search').value = '';
@@ -1646,10 +2163,68 @@ $('#import-apply').onclick = async () => {
     notice(`${unassignedQuotes} 处引文没有明确的已知说话人，已单独拆句并暂交旁白。请逐句检查并分配角色。`);
   }
 };
+async function editFromStory(chapterId, number) {
+  if (operation || switchingChapter || document.querySelector('dialog[open]')) return false;
+  if (chapterId && chapterId !== state.chapterId) await openChapter(chapterId);
+  if ((state.chapterId || null) !== chapterId) return false;
+  setView('script');
+  if (number && state.lines[number - 1]) {
+    selectedLine = state.lines[number - 1].id;
+    filterDialogue('', true, selectedLine);
+    const row = $('[data-line="' + CSS.escape(selectedLine) + '"]', $('#script-lines'));
+    if (row) {
+      $('.line-text', row).focus({preventScroll: true});
+      row.scrollIntoView({block: 'center'});
+    }
+  } else $('#workspace').scrollIntoView({block: 'start'});
+  return true;
+}
+
+// A story edit can affect multiple chapters. Keep imports, keyboard saves and
+// book switches out of the short interval between the commit and its reload.
+async function writeStoryScript(send) {
+  if (operation || switchingChapter || dirty || saving) throw new Error('请等当前编辑保存完毕，再校对台本。');
+  const book = getLoadedBookId();
+  const surfaces = [$('.sidebar'), $('.topbar'), $('#workspace')];
+  const before = surfaces.map(el => el.inert);
+  operation = true;
+  updateStatus();
+  surfaces.forEach(el => { el.inert = true; });
+  try {
+    const result = await send();
+    if (getLoadedBookId() !== book || !await loadState(true, book)) {
+      throw new Error('本次校对已保存，当前界面未能重新载入。请刷新后核对，不要重复采用。');
+    }
+    return result;
+  } finally {
+    operation = false;
+    surfaces.forEach((el, i) => { el.inert = before[i]; });
+    updateStatus();
+  }
+}
+
+const scriptContext = () => ({bookId: !loaded ? null : state.chapterId ? state.libraryId : 'draft',
+    chapterId: state.chapterId || null, title: state.title, chapter: state.chapter,
+    rev: state.rev, chapters: library?.chapters || [], view: currentView, lineCount: state.lines.length,
+    draftId: state.chapterId ? '' : state.draftSourceId || state.title, dirty});
+story = mountStory({
+  api, save, ask, toast, icon, escapeHTML, writeScript: writeStoryScript, jump: editFromStory,
+  context: scriptContext, refreshJobs,
+  onDraftStatus: status => { reviewSave = status; updateSaveStatus(); },
+  importText: () => $('#import-open').click(),
+  openRoles: async chapterId => { if (await editFromStory(chapterId)) await openVoiceReview(); }
+});
+setView('script');
+document.documentElement.setAttribute('data-editor-bound', '');
 loadState();
 if (document.documentElement.hasAttribute('data-desktop')) {
   const getBookChapters = () => library?.chapters || [];
-  import('/desktop/desktop.js').then(module => module.mount({save, loadState, openChapter, activeChapterId, openVoiceReview, getLoadedBookId, refreshJobs, getBookChapters, ask, getAuditionSelection: () => ({chapterId: activeChapterId(), lineIds: state.lines.some(line => line.id === selectedLine) ? [selectedLine] : []})})).catch(error => {
-    notice(`本地工作区暂未加载：${error.message}`, '重新连接', () => loadState(), true);
+  import('/desktop/desktop.js').then(module => module.mount({save, scriptContext, loadState, openChapter, activeChapterId, openVoiceReview, getLoadedBookId, refreshJobs, getBookChapters, ask, getAuditionSelection: () => ({chapterId: activeChapterId(), lineIds: state.lines.some(line => line.id === selectedLine) ? [selectedLine] : []})})).catch(() => {
+    // The editor can still work. Its successful state fetch must not erase
+    // this separate warning or leave the user without a way to reload tools.
+    $('#desktop-unavailable').hidden = false;
+    $('#retry-desktop').onclick = async () => {
+      if (await save()) location.reload();
+    };
   });
 }

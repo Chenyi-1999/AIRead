@@ -74,6 +74,15 @@ class BookDeleteTests(unittest.TestCase):
             reopened.studio.close_worker()
         self.assert_isolated()
 
+    def test_closing_an_idle_book_does_not_wait_for_its_own_lock(self):
+        studio = self.work.studio
+        # A library transaction holds both locks until its replacement has
+        # become active. Even the queue sentinel must complete in that scope.
+        with self.work.lock, studio.lock:
+            studio.close_worker()
+            self.assertFalse(studio.worker.is_alive())
+            self.assertEqual(studio.queue.unfinished_tasks, 0)
+
     def test_invalid_target_title_and_jobs_never_remove(self):
         for key, title in (("draft", "自由剧本"), ("../outside", "第一本"), (self.one, "过时名称")):
             with self.assertRaises(APIError):

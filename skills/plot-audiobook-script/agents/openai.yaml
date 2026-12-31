@@ -1,0 +1,4 @@
+interface:
+  display_name: "有声书台本与导演校读"
+  short_description: "按原文核对人物与听者，分章处理潜台词、角色成长和逐句演绎"
+  default_prompt: "使用 $plot-audiobook-script 将这本书制成声间多人配音台本，核对跨章人物关系和潜台词，并列出需要复核的句子。"

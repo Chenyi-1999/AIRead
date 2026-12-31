@@ -99,6 +99,21 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(job["status"], "done", job)
         return job
 
+    def test_export_failure_does_not_lose_chapter_and_can_be_retried_without_inference(self):
+        path = self.work.storage.output_directory()
+        with patch("desktop.workspace.publish_chapter", side_effect=OSError("full")):
+            job = self.publish("c3")
+        self.assertIn("成品另存失败", job["outputError"])
+        self.assertTrue((self.studio.data_dir / "jobs" / job["id"] / "audio.mp3").is_file())
+        self.assertEqual(self.work.export_finished(), {"saved": 1, "unchanged": 0})
+        self.assertNotIn("outputError", job)
+        self.assertEqual(self.work.export_finished(), {"saved": 0, "unchanged": 1})
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(list(path.rglob("*.mp3"))), 1)
+        again = self.publish("c3")
+        self.assertEqual(again["outputName"], next(path.rglob("*.mp3")).name)
+        self.assertEqual(len(list(path.rglob("*.mp3"))), 1)
+
     def restart(self):
         self.studio.close_worker()
         self.model_patch.stop()
@@ -565,6 +580,103 @@ class BatchTests(unittest.TestCase):
         self.batch._overview_checked = 0
         summary = self.batch.book_summary()
         self.assertEqual((summary["completedChapters"], summary["nextChapterId"]), (0, "c1"))
+
+    def test_active_range_has_durable_queued_job_and_one_cursor_per_chapter(self):
+        self.block_chapter = "第二章"
+        selection = {"startChapterId": "c1", "endChapterId": "c3"}
+        saved = []
+        persist = self.batch._persist
+
+        def observe():
+            persist()
+            state = self.batch._records[self.key]
+            saved.append((state["phase"], state["completed"], state["nextChapterId"]))
+
+        with patch.object(self.batch, "_persist", side_effect=observe):
+            self.batch.start(self.key, selection)
+            self.assertTrue(self.entered.wait(5))
+            with self.studio.lock:
+                self.assertEqual(self.studio.store["jobs"][-1]["status"], "running")
+                durable = json.loads(self.studio.store_path.read_text(encoding="utf-8"))["jobs"]
+                self.assertEqual([(j["chapterId"], j["status"]) for j in durable],
+                                 [("c1", "done"), ("c2", "queued")])
+            recovered = DesktopBatch(self.work, self.models).record(self.key)
+            self.assertEqual((recovered["phase"], recovered["nextChapterId"]), ("stopped", "c2"))
+            self.assertEqual(recovered["currentJobId"], "")
+            self.assertEqual(recovered["chapterRange"], selection)
+            self.release.set()
+            self.assertEqual(self.wait_batch(timeout=15)["phase"], "done")
+        self.assertEqual(saved, [("running", 0, "c1"), ("running", 1, "c2"), ("running", 2, "c3"),
+                                 ("done", 3, "")])
+        final = DesktopBatch(self.work, self.models).record(self.key)
+        self.assertEqual((final["phase"], final["processed"], final["completed"]), ("done", 3, 3))
+        self.assertFalse(final["active"] or final["currentJobId"] or final["nextChapterId"])
+        settled = self.studio.store["jobs"][-1]
+        self.assertTrue(self.studio.wait_for_render(settled, timeout=0))
+
+    def test_stop_during_last_chapter_keeps_the_completed_audio_and_stop_request(self):
+        self.block_chapter = "第三章"
+        self.batch.start(self.key, {"startChapterId": "c3", "endChapterId": "c3"})
+        self.assertTrue(self.entered.wait(3))
+        self.assertEqual(self.batch.stop(self.key)["phase"], "stopping")
+        self.release.set()
+        status = self.wait_batch()
+        self.assertEqual((status["phase"], status["completed"], status["nextChapterId"]), ("stopped", 1, ""))
+        self.restart()
+        self.assertEqual(self.batch.status()["phase"], "stopped")
+        self.batch.start(self.key)
+        resumed = self.wait_batch()
+        self.assertEqual((resumed["phase"], resumed["skippedGenerated"]), ("done", 1))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_trailing_existing_chapter_still_counts_even_with_no_next_render(self):
+        self.publish("c3")
+        self.calls.clear()
+        self.batch.start(self.key, {"startChapterId": "c2", "endChapterId": "c3"})
+        status = self.wait_batch()
+        self.assertEqual((status["phase"], status["processed"], status["completed"],
+                          status["skippedGenerated"]), ("done", 2, 1, 1))
+        self.assertEqual([c["chapter"] for c in self.calls], ["第二章"])
+
+    def test_last_checkpoint_failure_keeps_published_audio_and_skips_it_on_resume(self):
+        persist = self.batch._persist
+        selection = {"startChapterId": "c3", "endChapterId": "c3"}
+
+        def fail_last():
+            if self.batch._state["phase"] == "done":
+                raise OSError("final checkpoint unavailable")
+            persist()
+
+        with patch.object(self.batch, "_persist", side_effect=fail_last):
+            self.batch.start(self.key, selection)
+            state = self.wait_batch()
+        self.assertEqual((state["phase"], state["completed"]), ("paused", 1))
+        self.assertIn("final checkpoint unavailable", state["error"])
+        self.restart()
+        self.assertEqual(self.batch.status()["chapterRange"], selection)
+        self.batch.start(self.key)
+        resumed = self.wait_batch()
+        self.assertEqual((resumed["phase"], resumed["completed"], resumed["skippedGenerated"]), ("done", 0, 1))
+        self.assertEqual([c["chapter"] for c in self.calls], ["第三章"])
+
+    def test_failed_publication_notifies_the_batch_and_preserves_the_cursor(self):
+        original = self.studio._save
+
+        def fail_publication():
+            if self.studio.store["jobs"] and self.studio.store["jobs"][-1]["status"] == "done":
+                raise OSError("test publication cannot be saved")
+            original()
+
+        with patch.object(self.studio, "_save", side_effect=fail_publication):
+            self.batch.start(self.key, {"startChapterId": "c1", "endChapterId": "c2"})
+            status = self.wait_batch(timeout=10)
+        self.assertEqual((status["phase"], status["completed"], status["nextChapterId"]), ("paused", 0, "c1"))
+        self.assertEqual(self.studio.store["jobs"][-1]["status"], "failed")
+        self.assertFalse(self.work.storage.output_directory().exists())
+        self.assertEqual(len(self.calls), 1)
+        self.batch.start(self.key)
+        self.assertEqual(self.wait_batch(timeout=10)["completed"], 2)
+        self.assertEqual([c["chapter"] for c in self.calls], ["第一章", "第一章", "第二章"])
 
     def test_inclusive_50_to_80_uses_directory_ids_and_freezes_input(self):
         # IDs deliberately differ from chapter numbers and lexical ordering.

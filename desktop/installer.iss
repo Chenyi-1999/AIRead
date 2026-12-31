@@ -1,4 +1,4 @@
-#define AppVersion "1.7.1"
+#define AppVersion "1.7.2"
 [Setup]
 AppId={{F51A5E9A-1538-4D8C-8D5C-2E1A32B527AF}
 AppName=声间 · 有声书工作室

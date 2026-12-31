@@ -15,6 +15,13 @@ import tempfile
 import time
 import wave
 
+try:
+    from . import device_policy
+    from .child_lifetime import own_child
+except ImportError:
+    import device_policy
+    from child_lifetime import own_child
+
 
 BASE = "qwen-talker-1.7b-base-Q4_K_M.gguf"
 DESIGN = "qwen-talker-1.7b-voicedesign-Q4_K_M.gguf"
@@ -41,6 +48,7 @@ class DesktopTTS:
             raise ValueError("计算设备仅支持 auto、cpu 或 cuda")
         self.cancel = cancel
         self.last_device = None
+        self.placement = device_policy.AutoPlacement()
 
     @property
     def binary(self):
@@ -100,6 +108,12 @@ class DesktopTTS:
         output.parent.mkdir(parents=True, exist_ok=True)
         parent = Path(work_dir).resolve() if work_dir else output.parent
         parent.mkdir(parents=True, exist_ok=True)
+        return self.placement.run(model, self.device.lower(), lambda selection: self._attempt(
+            text, output, role, reference, reference_text, direction, parent, cancel, selection))
+
+    def _attempt(self, text, output, role, reference, reference_text, direction, parent, cancel, selection):
+        if _cancelled(cancel):
+            raise DesktopTTSCancelled("已取消本机语音合成")
         with tempfile.TemporaryDirectory(prefix="qwen-", dir=parent) as temp:
             folder = Path(temp)
             # Keep the pending output beside its final destination so replace
@@ -114,8 +128,8 @@ class DesktopTTS:
                            "--codec", str(self.model_root / CODEC), "--lang", "Chinese",
                            "--format", "wav16", "--seed", str(seed),
                            "--max-new", str(min(2048, max(128, len(text) * 8 + 80))), "-o", str(pending)]
-                if self.device.lower() != "auto":
-                    command += ["--device", "CPU" if self.device.lower() == "cpu" else "CUDA0"]
+                if selection != "auto":
+                    command += ["--device", "CPU" if selection == "cpu" else "CUDA0"]
                 if reference:
                     transcript = folder / "reference.txt"
                     transcript.write_text(str(reference_text).strip(), encoding="utf-8")
@@ -159,17 +173,13 @@ class DesktopTTS:
                                        cwd=self.runtime_dir, env=env,
                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             deadline = time.monotonic() + 1800
-            try:
+            with own_child(process):
                 while process.poll() is None:
                     if _cancelled(cancel):
                         raise DesktopTTSCancelled("已取消本机语音合成")
                     if time.monotonic() >= deadline:
                         raise RuntimeError("本机语音合成超过 30 分钟，请缩短文本后重试")
                     time.sleep(0.1)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=10)
             log.seek(0)
             detail = log.read().decode("utf-8", errors="replace")
             devices = re.findall(r"\[Load\] Talker backend:\s*(CUDA\d*|CPU)\b", detail)
@@ -177,7 +187,7 @@ class DesktopTTS:
             if process.returncode:
                 detail = detail[-4000:]
                 message = "CUDA 合成失败，请检查 NVIDIA 驱动与可用显存" if self.device.lower() in ("cuda", "cuda0") else "Qwen3-TTS 本机进程失败"
-                raise RuntimeError("%s（%s）：%s" % (message, process.returncode, detail))
+                raise device_policy.inference_failure("%s（%s）：%s" % (message, process.returncode, detail), detail)
             if self.device.lower() in ("cuda", "cuda0") and self.last_device != "CUDA0":
                 raise RuntimeError("请求的 CUDA0 设备未被原生运行时确认，合成结果未发布")
 

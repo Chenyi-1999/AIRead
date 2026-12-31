@@ -200,16 +200,10 @@ class ScriptPack:
             raise ValueError("台本包无效：" + str(exc)) from exc
 
     @staticmethod
-    def _manifest(value):
-        if (not isinstance(value, dict) or value.get("format") != "airead-script-pack" or
-                type(value.get("version")) is not int or value["version"] != 1):
-            _fail("不支持的格式或版本")
-        book = value.get("book")
-        if not isinstance(book, dict) or book.get("model") != "qwen3":
-            _fail("作品必须使用 qwen3")
-        _id(book.get("id"))
+    def book_state(book):
+        """Validate shared metadata once, for both streaming export and import."""
         title = text(book.get("title"), "book title", 300, False)
-        roles, chapters = book.get("roles"), book.get("chapters")
+        roles = book.get("roles")
         if not isinstance(roles, list) or any(not isinstance(role, dict) or not ROLE_FIELDS <= role.keys() for role in roles):
             _fail("角色必须包含完整设定")
         state = validate_state({"rev": 0, "title": title, "chapter": "", "model": "qwen3", "roles": roles, "lines": []}, desktop_mode=True)
@@ -218,7 +212,7 @@ class ScriptPack:
         for role, supplied in zip(roles, supplied_roles):
             if "aliases" in supplied:
                 aliases = supplied["aliases"]
-                if not isinstance(aliases, list) or len(aliases) > 16:
+                if not isinstance(aliases, list) or len(aliases) > 64:
                     _fail("角色别名无效或超限")
                 seen = {role["name"]}
                 for alias in aliases:
@@ -227,42 +221,64 @@ class ScriptPack:
                         _fail("角色别名无效或重复")
                     seen.add(alias)
                 role["aliases"] = copy.deepcopy(aliases)
-        by_id = {_id(role["id"]): role for role in roles}
+        for role in roles:
+            _id(role["id"])
+        return state
+
+    @staticmethod
+    def chapter(state, chapter):
+        roles = state["roles"]
+        if not isinstance(chapter, dict):
+            _fail("章节格式无效")
+        chapter_id = _id(chapter.get("id"))
+        name = text(chapter.get("name"), "chapter name", 300, False)
+        body = text(chapter.get("text"), "chapter text", 1_000_000, False)
+        lines = chapter.get("lines")
+        if not isinstance(lines, list) or not 1 <= len(lines) <= engine.DESKTOP_MAX_LINES:
+            _fail("逐句台本数量无效或超限")
+        if any(not isinstance(line, dict) or not {"id", "role", "text", "direction"} <= line.keys() for line in lines):
+            _fail("逐句台本字段不完整")
+        checked = validate_state(dict(state, chapter=name, lines=lines), desktop_mode=True)["lines"]
+        for line in checked:
+            _id(line["id"])
+            text(line["text"], "render line", 2400)
+            text(line["direction"], "render direction", 300)
+        _check_script(chapter, checked, roles)
+        if sum(len(line["text"].strip()) for line in checked) > engine.MAX_TEXT:
+            _fail("章节超过生成字数上限")
+        result = {"id": chapter_id, "name": name, "text": body, "lines": checked}
+        if "model" in chapter:
+            if chapter["model"] not in DESKTOP_CHAPTER_MODELS:
+                _fail("章节生成模型无效")
+            result["model"] = chapter["model"]
+        if "nonSpoken" in chapter:
+            result["nonSpoken"] = copy.deepcopy(chapter["nonSpoken"])
+        return result
+
+    @staticmethod
+    def _manifest(value):
+        if (not isinstance(value, dict) or value.get("format") != "airead-script-pack" or
+                type(value.get("version")) is not int or value["version"] != 1):
+            _fail("不支持的格式或版本")
+        book = value.get("book")
+        if not isinstance(book, dict) or book.get("model") != "qwen3":
+            _fail("作品必须使用 qwen3")
+        _id(book.get("id"))
+        state = ScriptPack.book_state(book)
+        title, roles = state["title"], state["roles"]
+        by_id = {role["id"]: role for role in roles}
+        chapters = book.get("chapters")
         if not isinstance(chapters, list) or not 1 <= len(chapters) <= 10000:
             _fail("章节数量无效")
         clean, ids, total_lines = [], set(), 0
         for chapter in chapters:
-            if not isinstance(chapter, dict):
-                _fail("章节格式无效")
-            chapter_id = _id(chapter.get("id"))
-            if chapter_id in ids:
+            result = ScriptPack.chapter(state, chapter)
+            if result["id"] in ids:
                 _fail("章节编号重复")
-            ids.add(chapter_id)
-            name = text(chapter.get("name"), "chapter name", 300, False)
-            body = text(chapter.get("text"), "chapter text", 1_000_000, False)
-            lines = chapter.get("lines")
-            if not isinstance(lines, list) or not 1 <= len(lines) <= engine.DESKTOP_MAX_LINES:
-                _fail("逐句台本数量无效或超限")
-            total_lines += len(lines)
+            ids.add(result["id"])
+            total_lines += len(result["lines"])
             if total_lines > TOTAL_LINE_LIMIT:
                 _fail("整部作品逐句台本数量超限")
-            if any(not isinstance(line, dict) or not {"id", "role", "text", "direction"} <= line.keys() for line in lines):
-                _fail("逐句台本字段不完整")
-            checked = validate_state(dict(state, chapter=name, lines=lines), desktop_mode=True)["lines"]
-            for line in checked:
-                _id(line["id"])
-                text(line["text"], "render line", 2400)
-                text(line["direction"], "render direction", 300)
-            _check_script(chapter, checked, roles)
-            if sum(len(line["text"].strip()) for line in checked) > engine.MAX_TEXT:
-                _fail("章节超过生成字数上限")
-            result = {"id": chapter_id, "name": name, "text": body, "lines": checked}
-            if "model" in chapter:
-                if chapter["model"] not in DESKTOP_CHAPTER_MODELS:
-                    _fail("章节生成模型无效")
-                result["model"] = chapter["model"]
-            if "nonSpoken" in chapter:
-                result["nonSpoken"] = copy.deepcopy(chapter["nonSpoken"])
             clean.append(result)
         voices = value.get("voices")
         if not isinstance(voices, list) or len(voices) > DESKTOP_MAX_ROLES:

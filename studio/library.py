@@ -3,6 +3,7 @@
 Chapter identifiers are metadata, never paths. A manifest is read once at startup;
 only chapters the user opens are segmented and persisted by the studio.
 """
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -22,9 +23,45 @@ PAIRS = {"“": "”", "‘": "’", "「": "」", "『": "』", '"': '"'}
 NAME_FOLLOW = re.compile(r"^(?:$|[\s，,。：:！？!?；;“”「」‘’]|[道曰云说问答回解喊叫喝感笑怒叹摇点看望盯对向朝给告呵哈嘿哼不只却也便又仍随继低大小高轻冷淡慢缓沉朗正反急忙连忍停接闻听抬转站坐走冲伸拍摆挥皱瞪挑眉眼脸面身心目神嘴语有没已就则和与被让])")
 
 
+CHAPTER_DIGITS = str.maketrans("零〇一二两三四五六七八九", "001223456789")
+CHAPTER_UNITS = {"十": 10, "百": 100, "千": 1000}
+
+
+def chapter_number(chapter_id, title):
+    """Imported ch-N identifiers are positions, which can include front matter."""
+    match = re.search(r"第\s*([\d零〇一二两三四五六七八九十百千万]{1,12})\s*[章回节]", title)
+    if not match:
+        match = re.search(r"\bchapter\s+(\d+)\b", title, re.I)
+    if not match:
+        suffix = re.search(r"[-_](\d+)$", chapter_id)
+        return int(suffix[1]) if suffix and not re.fullmatch(r"ch-\d+", chapter_id) else None
+    value = match[1].translate(CHAPTER_DIGITS)
+    if value.isdecimal():
+        return int(value)
+    total = section = 0
+    digits = ""
+    for char in value:
+        if char.isdecimal():
+            digits += char
+        elif char == "万":
+            total += (section + int(digits or "0") or 1) * 10000
+            section, digits = 0, ""
+        else:
+            section += int(digits or "1") * CHAPTER_UNITS[char]
+            digits = ""
+    return total + section + int(digits or "0")
+
+
 def fingerprint(state):
     """Revision/transport metadata never changes the identity of rendered content."""
     content = {key: state[key] for key in ("title", "chapter", "model", "roles", "lines")}
+    # A review lock changes editing permissions, never the sound of a line.
+    if any("storyLocked" in line for line in content["lines"]):
+        content["lines"] = [{k: v for k, v in line.items() if k != "storyLocked"}
+                            for line in content["lines"]]
+    if any("aliases" in role for role in content["roles"]):
+        content["roles"] = [{k: v for k, v in role.items() if k != "aliases"}
+                            for role in content["roles"]]
     if state.get("roleBindings"):
         content["roleBindings"] = state["roleBindings"]
     return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False,
@@ -106,6 +143,17 @@ def _ranges(paragraph):
                 start = index
             stack.append(PAIRS[char])
     return ranges
+
+
+def chapter_lines(chapter_id, chapter, roles, exclusions):
+    """Prepare an unopened chapter from immutable manifest and cast snapshots."""
+    if "lines" in chapter:
+        return copy.deepcopy(chapter["lines"]), 0
+    # Newly approved characters must not change the implicit assignments or
+    # segmentation in an unopened chapter which has already been analyzed.
+    excluded = set(exclusions.get(chapter_id, ()))
+    cast = [role for role in roles if role["id"] not in excluded]
+    return segment(chapter["text"], cast or roles, chapter_id)
 
 
 def segment(body, roles, chapter_id):

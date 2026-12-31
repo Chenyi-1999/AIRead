@@ -22,3 +22,12 @@ VoxCPM 0.5B (Apache-2.0): https://github.com/OpenBMB/VoxCPM
 https://huggingface.co/audio-cpp/audio.cpp-gguf
 https://modelscope.cn/models/HereIsMark/audio.cpp-gguf
 下载地址、版本、文件大小和 SHA-256 见随程序安装的 desktop/optional_manifest.json。
+
+可选的本机情节分析由用户单独下载。Qwen3-1.7B-GGUF（Q8_0，Apache-2.0）只用于阅读小说。
+https://huggingface.co/Qwen/Qwen3-1.7B-GGUF
+https://modelscope.cn/models/Qwen/Qwen3-1.7B-GGUF
+llama.cpp CPU x64 b13805（MIT）在本机按需运行。LLVM OpenMP 等组件的许可见所下载运行库目录。
+https://github.com/ggml-org/llama.cpp/releases/tag/b13805
+https://github.com/ggml-org/llama.cpp/blob/b13805/LICENSE
+精确的运行库、文件列表、权重版本和 SHA-256 见 desktop/reading_manifest.json。
+系统校读使用 Windows 已安装的 System.Speech 及本机语音，不附带系统语音包。

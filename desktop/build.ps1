@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)] [string]$Iscc,
     [Parameter(Mandatory)] [string]$WebviewSetup,
     [Parameter(Mandatory)] [string]$BuildRoot,
-    [string]$OutputDir
+    [string]$OutputDir,
+    [string]$ArchiveVault
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/..").Path
@@ -29,7 +30,9 @@ $versionSetting = Select-String -LiteralPath "$PSScriptRoot/installer.iss" -Enco
 $setupName = $outputSetting.Matches[0].Groups[1].Value.Trim().Replace('{#AppVersion}', $versionSetting.Matches[0].Groups[1].Value) + '.exe'
 $setup = Get-Item -LiteralPath (Join-Path $OutputDir $setupName)
 $releaseVersion = $setup.VersionInfo.ProductVersion.Trim()
-& $Python "$PSScriptRoot/archive_release.py" --release $setup.FullName --version $releaseVersion
+$archiveOptions = @()
+if ($ArchiveVault) { $archiveOptions = @('--vault', $ArchiveVault) }
+& $Python "$PSScriptRoot/archive_release.py" --release $setup.FullName --version $releaseVersion @archiveOptions
 if ($LASTEXITCODE -ne 0) {
     throw "Installer built at $($setup.FullName). Archiving or catalog registration failed; use archive_release.py to recover."
 }
